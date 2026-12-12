@@ -1,0 +1,36 @@
+# nightly.toml - Nightly's own settings.
+# Repos, their paths and their Gates live in the shared Registry with Familiar:
+# Heim/agents/repos.toml. There is deliberately no repo list in this file.
+
+registry = "~/Documents/Obsidian/Heim/agents/repos.toml"
+
+[night]
+start = "00:01"                 # when the Night may start
+end = "06:00"                   # when it stops; an Attempt still running is left to finish (M4 Pauses it)
+min_start_minutes = 45          # no new Attempt starts with less time than this left
+
+[linear]
+team = "LAG"
+ready_label = "ready-for-agent"
+human_label = "ready-for-human"
+
+[engine]
+model = "deepseek-v4.1-flash:cloud"
+# The whole launch line is config: `{model}` is filled in. Nightly appends the prompt.
+launch = "ollama launch claude --model {model} --yes -- --permission-mode bypassPermissions -p"
+turn_cap = 150                  # used by the Attempt caps in M2
+time_cap_minutes = 90           # kill one Attempt after this long
+
+[gates]
+fix_rounds = 2                  # fix rounds when the repo checks fail
+max_changed_lines = 300         # default PR limit; a repo entry may override it
+protected = [".github/", ".env", ".secrets", ".venv/", "venv/", "node_modules/", ".git/"]
+
+[github]
+ci_timeout_minutes = 30
+ci_fix_rounds = 1
+
+[paths]
+work_root = "~/nightly-work"
+log_dir = "~/Library/Logs/nightly"
+lock = "~/Library/Application Support/nightly/lock"
