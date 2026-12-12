@@ -5,6 +5,8 @@ it in one Rex session. It asks Linear for the best ready Ticket, works it in a f
 work copy with Claude Code headless on Ollama, runs the repo's Gates, and opens a green
 PR. Then it takes the next Ticket. **M1 stops at the PR: nothing is merged.**
 
+<img width="2048" height="2048" alt="Gemini_Generated_Image_acsxe9acsxe9acsx" src="https://github.com/user-attachments/assets/a8d24031-8a40-4b1e-8d7b-6e79999cdb01" />
+
 It is Familiar's sibling. Familiar reacts to a delegated Ticket and stops at a draft PR.
 Nightly picks its own Tickets on a schedule.
 
