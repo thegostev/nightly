@@ -33,6 +33,12 @@ done_state = "Done"             # where a Shipped Ticket lands
 maintenance_project = "Maintenance & Enablement"   # Tier 1
 initiative = "Making"           # Tiers 2 and 3
 
+[kinds]
+# Shared with Familiar: the Kinds file, the resolver and the Guardrails live in Heim.
+# Errands start only after no dev Ticket is left in the Night.
+path = "~/Documents/Obsidian/Heim/agents/kinds.yaml"
+guardrails = "~/Documents/Obsidian/Heim/guardrails"
+
 [engine]
 model = "deepseek-v4.1-flash:cloud"
 # The whole launch line is config: `{model}` is filled in. Nightly appends the prompt,

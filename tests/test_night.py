@@ -20,8 +20,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT.parents[1]))
 
 import nightly  # noqa: E402
+import kindslib  # noqa: E402
+
+REAL_KINDS = ROOT.parents[1] / "kinds.yaml"
+REAL_GUARDRAILS = ROOT.parents[2] / "guardrails"
 
 GIT_ENV = {
     "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
@@ -29,7 +34,8 @@ GIT_ENV = {
     "GIT_CONFIG_NOSYSTEM": "1",
 }
 LABEL_IDS = {"ready-for-agent": "lbl-ready", "ready-for-human": "lbl-human",
-             "repo:demo": "lbl-repo"}
+             "repo:demo": "lbl-repo", "agent:summarize": "lbl-summarize",
+             "agent:done": "lbl-done"}
 
 
 def git(cwd, *args):
@@ -41,10 +47,10 @@ def ticket(ident, title="Do the thing", priority=2, labels=("ready-for-agent",),
            state="backlog", children=(), children_done=(), blocked_by=(), delegate=None,
            slug="abc123", created="2026-12-01T00:00:00Z", url="",
            project_name="Other", project_status="started", initiatives=(),
-           project_id="proj-abc", parent=None):
+           project_id="proj-abc", parent=None, description="Make it so."):
     return {
         "id": ident, "identifier": ident, "title": title,
-        "description": "Make it so.", "url": url or f"https://linear.app/lage/issue/{ident}",
+        "description": description, "url": url or f"https://linear.app/lage/issue/{ident}",
         "priority": priority,
         "createdAt": created, "state": {"type": state, "name": state},
         "labels": {"nodes": [{"id": LABEL_IDS.get(name, name), "name": name}
@@ -80,7 +86,8 @@ class FakeLinear:
         self.project_updates = []
         self.fail_comment_marker = None
         self.failed_comments = []
-        self._labels = {"ready-for-agent": "lbl-ready", "ready-for-human": "lbl-human"}
+        self._labels = {"ready-for-agent": "lbl-ready", "ready-for-human": "lbl-human",
+                        "agent:summarize": "lbl-summarize", "agent:done": "lbl-done"}
         self._states = {"Backlog": "st-backlog", "Todo": "st-todo",
                         "In Progress": "st-progress", "Done": "st-done"}
 
@@ -141,6 +148,12 @@ class FakeLinear:
         self.created.append(ident)
         self.writes.append(("create", ident, inputs))
         return {"id": ident, "identifier": ident}
+
+    def create_label(self, team_id, name):
+        value = "lbl-" + name.split(":")[-1]
+        self._labels[name] = value
+        self.writes.append(("label", name))
+        return value
 
     def create_relation(self, blocker_id, blocked_id):
         self.relations.append((blocker_id, blocked_id))
@@ -334,6 +347,15 @@ if mode == "fail":
     print("the model crashed")
     sys.exit(1)
 if mode == "empty":
+    sys.exit(0)
+if mode == "errand":
+    print("**Verdict:** Worth doing.\\n"
+          "- The core idea is explained clearly (2026-03-14, example.com).\\n"
+          "- It gives three concrete actions.\\n"
+          "- The advanced part needs a paid account.\\n\\n"
+          "**Gaps / assumptions:**\\n"
+          "- Not verified: the current price.\\n"
+          "- Assumed: Alex wants the notes for work.")
     sys.exit(0)
 if mode == "split":
     print("NIGHTLY_SPLIT: the whole feature is too big for one PR")
@@ -606,7 +628,7 @@ claude_settings = {json.dumps(str(self.tmp / "claude-settings.json"))}
 """)
 
     def make_night(self, tickets, clock, dry_run=False, issue=None, quota=None,
-                   linear=None):
+                   linear=None, kinds=None, guardrails=None):
         self.linear = linear or FakeLinear(tickets)
         config = nightly.load_config(str(self.config_path))
         registry = nightly.Registry(str(self.registry_path))
@@ -617,7 +639,10 @@ claude_settings = {json.dumps(str(self.tmp / "claude-settings.json"))}
             nightly.Gates(config.get("gates")), nightly.GitHub(config.get("github")),
             config["paths"]["work_root"], tracker=tracker, clock=clock,
             dry_run=dry_run, issue=issue, log_fn=self.logs.append,
-            quota=quota, sleep_fn=getattr(clock, "sleep", None))
+            quota=quota, sleep_fn=getattr(clock, "sleep", None),
+            kinds=kinds if kinds is not None else kindslib.Kinds.from_file(REAL_KINDS),
+            kindslib=kindslib,
+            guardrails_dir=guardrails or REAL_GUARDRAILS)
         return night
 
     def gh_calls(self):
@@ -2157,6 +2182,122 @@ acceptance = ""
         self.assertTrue(any("second rollback" in line for line in self.logs))
         report = self.project_updates()[0][1]
         self.assertIn("a second rollback in the same Night", report)
+
+
+class ErrandTest(NightCase):
+    """The tracer: an `agent:summarize` issue is one Errand end to end (LAG-1287)."""
+
+    def errand(self, ident="LAG-2", title="A course", **changes):
+        options = {"labels": ("agent:summarize",),
+                   "description": "Turn this course into notes: https://example.com/course"}
+        options.update(changes)
+        return ticket(ident, title, **options)
+
+    def result_comments(self, ident):
+        return [body for body in self.comments_on(ident)
+                if nightly.RESULT_MARKER in body]
+
+    def claim_comments(self, ident):
+        return [body for body in self.comments_on(ident)
+                if nightly.CLAIM_MARKER in body]
+
+    def test_one_summarize_errand_posts_one_result_comment_and_agent_done(self):
+        os.environ["FAKE_ENGINE_MODES"] = "LAG-2:errand"
+        night = self.make_night([self.errand()],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+
+        self.assertEqual(len(self.claim_comments("LAG-2")), 1)
+        results = self.result_comments("LAG-2")
+        self.assertEqual(len(results), 1)
+        self.assertIn("**Verdict:**", results[0])
+        self.assertIn("**Gaps / assumptions:**", results[0])
+
+        updates = [write for write in self.linear.writes if write[0] == "update"]
+        self.assertEqual(updates[0][2], "st-progress")       # claimed
+        self.assertIn("lbl-done", updates[-1][3])
+        self.assertIn("lbl-summarize", updates[-1][3])       # Kind label kept
+        self.assertEqual(self.engine_starts(), ["LAG-2"])
+        self.assertTrue(any("Errand 1: LAG-2 (agent:summarize)" in line
+                            for line in self.logs), self.logs)
+
+    def test_the_result_comment_carries_the_agreed_shape(self):
+        os.environ["FAKE_ENGINE_MODES"] = "LAG-2:errand"
+        night = self.make_night([self.errand()],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+        body = self.result_comments("LAG-2")[0]
+        self.assertGreaterEqual(body.count("\n- "), 3)       # 3-5 bullets + gaps
+        self.assertIn("2026-03-14", body)                    # dated source
+        self.assertEqual(body.count("Not verified") +
+                         body.count("Assumed"), 2)           # exactly two gaps/assumptions
+
+    def test_the_same_issue_is_not_worked_again_on_the_next_night(self):
+        os.environ["FAKE_ENGINE_MODES"] = "LAG-2:errand"
+        first = self.make_night([self.errand()],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(first.run(), 0)
+        starts = len([line for line in self.engine_lines()
+                      if line.startswith("start LAG-2")])
+        results = len(self.result_comments("LAG-2"))
+
+        second = self.make_night([self.errand()],
+                                 AdvancingClock(datetime(2026, 12, 14, 0, 1)),
+                                 linear=self.linear)
+        self.assertEqual(second.run(), 0)
+        self.assertEqual(len([line for line in self.engine_lines()
+                              if line.startswith("start LAG-2")]), starts)
+        self.assertEqual(len(self.result_comments("LAG-2")), results)
+        self.assertEqual(len(self.claim_comments("LAG-2")), 1)
+
+    def test_an_issue_with_agent_infra_and_no_kind_label_is_ignored(self):
+        night = self.make_night([ticket("LAG-2", labels=("agent-infra",))],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+        self.assertFalse(self.engine_log.exists())
+        self.assertEqual(self.comments_on("LAG-2"), [])
+        self.assertFalse([write for write in self.linear.writes
+                          if write[0] in ("comment", "update", "label")])
+
+    def test_an_issue_already_in_progress_is_skipped_by_the_claim_lock(self):
+        night = self.make_night(
+            [self.errand(state="started")],
+            AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+        self.assertFalse(self.engine_log.exists())
+        self.assertEqual(self.comments_on("LAG-2"), [])
+        self.assertFalse([write for write in self.linear.writes
+                          if write[0] in ("comment", "update", "label")])
+
+    def test_errands_start_only_after_the_dev_ticket_is_done(self):
+        os.environ["FAKE_ENGINE_MODES"] = "LAG-2:errand"
+        tickets = [ticket("LAG-1", "Dev first"), self.errand()]
+        night = self.make_night(tickets, AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+        self.assertEqual(self.engine_starts(), ["LAG-1", "LAG-2"])
+        self.assertEqual(len(self.result_comments("LAG-2")), 1)
+
+    def test_the_night_report_lists_the_errand_next_to_the_attempts(self):
+        os.environ["FAKE_ENGINE_MODES"] = "LAG-2:errand"
+        night = self.make_night([self.errand()],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+        report = self.project_updates()[0][1]
+        self.assertIn("**Errands (1)**", report)
+        self.assertIn("[LAG-2]", report)
+        self.assertIn("agent:summarize", report)
+        self.assertIn("Result comment posted", report)
+        self.assertIn("Errands: 1/1 done", report)
+
+    def test_a_dry_run_errand_works_nothing(self):
+        night = self.make_night([self.errand()],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)),
+                                dry_run=True)
+        self.assertEqual(night.run(), 0)
+        self.assertEqual(self.comments_on("LAG-2"), [])
+        self.assertFalse([write for write in self.linear.writes
+                          if write[0] in ("comment", "update", "label")])
+        self.assertTrue(any("errand LAG-2: dry run" in line for line in self.logs))
 
 
 class NightReportTest(NightCase):
