@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Nightly v2 (M1) - work ready Linear Tickets overnight, one at a time, to a green PR.
+"""Nightly v2 (M2) - work ready Linear Tickets overnight, one at a time, to a green PR.
 
 Flow:
   bin/start.sh -> one Rex session `nightly-MMDD` -> this supervisor
   -> before every Attempt asks Linear for the best ready Ticket (no local queue)
+  -> ranks by Tier, then Linear priority, then age
   -> routes it through the shared Registry (Heim/agents/repos.toml)
   -> makes a fresh Work copy from origin/main on a new branch
-  -> runs Claude Code headless on Ollama (`ollama launch claude ... --yes -- ... -p`)
-  -> Gates: commits exist, protected paths, PR size, repo checks with fix rounds
-  -> pushes the branch, opens a PR, waits for green CI. Nothing is merged (M1).
+  -> runs Claude Code headless on Ollama with shared Guides and a deny list
+  -> Gates: commits, per-commit size, protected paths, PR size, a test change
+  -> pushes the branch, opens a PR (draft when Stopped), waits for green CI
+  -> Stopped writes `ready-for-human`, Todo and a comment; 3 in a row end the Night.
 
 Standard library only (Python 3.11+ for tomllib).
 Secrets: ~/.secrets/nightly.env - never in this folder.
@@ -30,7 +32,7 @@ import tomllib
 import traceback
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, time as dtime, timedelta
 from pathlib import Path
 
@@ -41,11 +43,38 @@ LINEAR_API = "https://api.linear.app/graphql"
 SHELL = "/bin/zsh" if Path("/bin/zsh").exists() else "/bin/bash"
 DEFAULT_PROTECTED = [".github/", ".env", ".secrets", ".venv/", "venv/", "node_modules/", ".git/"]
 SECRET_KEYS = {"LINEAR_API_KEY", "NIGHTLY_ENV"}
-OPEN_STATES = {"backlog", "unstarted", "started", "triage"}
+OPEN_STATES = {"backlog", "unstarted"}       # Backlog or Todo only
 DONE_STATES = {"completed", "canceled"}
+CLOSED_PROJECT_STATES = {"completed", "canceled"}
 REPO_LABEL = "repo:"
 OFF_LIMITS = {"nightly", "familiar"}     # an agent never works on itself
 DEFAULT_LAUNCH = "ollama launch claude --model {model} --yes -- --permission-mode bypassPermissions -p"
+SOFT_COMMIT_LINES = 100                  # listed in the PR body
+HARD_COMMIT_LINES = 200                  # Stops the Attempt
+DEFAULT_MAX_LINES = 300                  # PR limit
+REPO_MISSING_MARKER = "<!-- nightly:missing-repo -->"
+
+LOCK_FILES = {"package-lock.json", "pnpm-lock.yaml", "yarn.lock", "npm-shrinkwrap.json",
+              "go.sum", "cargo.lock", "uv.lock", "poetry.lock", "pipfile.lock",
+              "composer.lock", "gemfile.lock", "bun.lockb", "deno.lock"}
+EXCLUDED_DIRS = {"fixtures", "__fixtures__"}
+TEST_DIRS = {"test", "tests", "__tests__", "spec", "specs"}
+TEST_FILE = re.compile(
+    r"(^|/)(test_[^/]+\.py|[^/]+_test\.(py|go|rs)|[^/]+\.(test|spec)\.[cm]?[jt]sx?)$")
+DOCS_DIRS = ("docs/", "doc/")
+MARKDOWN_EXTS = (".md", ".mdx", ".markdown")
+STACK_MARKERS = (("go.mod", "go"), ("package.json", "typescript"),
+                 ("pyproject.toml", "python"), ("requirements.txt", "python"),
+                 ("setup.py", "python"))
+
+NIGHTLY_RULES = """## Nightly rules
+- Write the failing test first when the repo has a test setup, then the code.
+- Commit after every green step with a clear message.
+- Keep every commit under 100 changed lines (lock files, fixtures and Markdown not counted).
+- Never resolve a merge conflict. Stop and leave it to Nightly.
+- Leave the work copy clean: every change committed.
+- Never run git push or gh, and never fetch from the web. Nightly ships the branch itself.
+- Never change a protected path. Gates check this outside your reach."""
 
 _log_file = None
 
@@ -159,6 +188,72 @@ def slug(text, n=40):
     return re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")[:n].strip("-")
 
 
+# ---------- counted lines (ADR 0010) ----------
+
+def is_markdown(path):
+    return str(path).lower().endswith(MARKDOWN_EXTS)
+
+
+def is_docs(path):
+    p = str(path).removeprefix("./")
+    return is_markdown(p) or p.startswith(DOCS_DIRS)
+
+
+def is_lock_file(path):
+    name = Path(str(path)).name.lower()
+    return name in LOCK_FILES or name.endswith(".lock")
+
+
+def is_excluded(path):
+    """Lock files, fixtures and Markdown do not count toward commit or PR size."""
+    parts = Path(str(path).removeprefix("./")).parts
+    return (is_markdown(path) or is_lock_file(path)
+            or any(part in EXCLUDED_DIRS for part in parts))
+
+
+def is_test_file(path):
+    p = str(path).removeprefix("./")
+    if any(part in TEST_DIRS for part in Path(p).parts):
+        return True
+    return bool(TEST_FILE.search(p))
+
+
+def numstat_path(line):
+    """The path from one `git diff --numstat` line; renames keep the new side."""
+    parts = line.split("\t")
+    if len(parts) < 3:
+        return ""
+    path = parts[-1].strip()
+    if " => " in path:
+        path = path.split(" => ")[-1].strip("{} ")
+    return path
+
+
+def counted_lines(numstat_text):
+    """Changed lines, leaving out lock files, fixtures and Markdown."""
+    total = 0
+    for line in numstat_text.splitlines():
+        path = numstat_path(line)
+        parts = line.split("\t")
+        if not path or is_excluded(path) or len(parts) < 2:
+            continue
+        if parts[0].isdigit() and parts[1].isdigit():
+            total += int(parts[0]) + int(parts[1])
+    return total
+
+
+def guides_dir_for(config):
+    paths = config.get("paths") or {}
+    default = HERE.parents[1] / "guides" if len(HERE.parents) > 1 else HERE / "guides"
+    return Path(paths.get("guides") or default).expanduser()
+
+
+def claude_settings_path_for(config):
+    paths = config.get("paths") or {}
+    return Path(os.environ.get("NIGHTLY_CLAUDE_SETTINGS") or paths.get(
+        "claude_settings", "~/Library/Application Support/nightly/claude-settings.json")).expanduser()
+
+
 # ---------- Registry ----------
 
 class Registry:
@@ -225,8 +320,12 @@ class Linear:
               nodes {
                 id identifier title description url priority createdAt
                 state { type name }
-                labels { nodes { name } }
-                project { slugId name }
+                labels { nodes { id name } }
+                project {
+                  slugId name
+                  status { type name }
+                  initiatives(first: 20) { nodes { id name } }
+                }
                 delegate { id name }
                 children(first: 20) { nodes { identifier state { type } } }
                 inverseRelations(first: 20) {
@@ -265,12 +364,63 @@ class Linear:
             raise SetupError(f"Linear API error: {data['errors']}")
         return data
 
+    def _query(self, query, variables):
+        return self._post(json.dumps({"query": query, "variables": variables}).encode())
+
+    def comments(self, issue_id):
+        query = """query($id: String!) {
+          issue(id: $id) { comments(first: 100) { nodes { body } } }
+        }"""
+        data = self._query(query, {"id": issue_id})
+        nodes = (((data.get("data") or {}).get("issue") or {}).get("comments") or {}).get("nodes") or []
+        return [node.get("body") or "" for node in nodes]
+
+    def create_comment(self, issue_id, body):
+        query = """mutation($input: CommentCreateInput!) {
+          commentCreate(input: $input) { success }
+        }"""
+        data = self._query(query, {"input": {"issueId": issue_id, "body": body}})
+        if not ((data.get("data") or {}).get("commentCreate") or {}).get("success"):
+            raise SetupError("Linear refused the comment")
+
+    def team_meta(self, team):
+        """Label and state ids for one team, by name. Read once per Night."""
+        query = """query($team: String!) {
+          team(id: $team) {
+            labels(first: 100) { nodes { id name } }
+            states(first: 100) { nodes { id name } }
+          }
+        }"""
+        data = self._query(query, {"team": team})
+        team_data = (data.get("data") or {}).get("team") or {}
+        labels = {node.get("name"): node.get("id") for node in
+                  ((team_data.get("labels") or {}).get("nodes") or [])}
+        states = {node.get("name"): node.get("id") for node in
+                  ((team_data.get("states") or {}).get("nodes") or [])}
+        return {"labels": labels, "states": states}
+
+    def update_issue(self, issue_id, state_id=None, label_ids=None):
+        inputs = {}
+        if state_id:
+            inputs["stateId"] = state_id
+        if label_ids is not None:
+            inputs["labelIds"] = label_ids
+        if not inputs:
+            return
+        query = """mutation($id: String!, $input: IssueUpdateInput!) {
+          issueUpdate(id: $id, input: $input) { success }
+        }"""
+        data = self._query(query, {"id": issue_id, "input": inputs})
+        if not ((data.get("data") or {}).get("issueUpdate") or {}).get("success"):
+            raise SetupError(f"Linear refused the update of {issue_id}")
+
 
 @dataclass
 class Ticket:
     issue: dict
     repo: str
     entry: dict
+    tier: int = 4
 
     @property
     def identifier(self):
@@ -299,26 +449,43 @@ class Queue:
         self.team = self.cfg.get("team", "LAG")
         self.ready = self.cfg.get("ready_label", "ready-for-agent")
         self.human = self.cfg.get("human_label", "ready-for-human")
+        self.maintenance = self.cfg.get("maintenance_project", "Maintenance & Enablement")
+        self.initiative = self.cfg.get("initiative", "Making")
+
+    def tier(self, issue):
+        """Tier from Linear, never a hard-coded project list (ADR 0001)."""
+        project = issue.get("project") or {}
+        name = (project.get("name") or "").strip()
+        if name and name == self.maintenance:
+            return 1
+        initiatives = {node.get("name") for node in
+                       ((project.get("initiatives") or {}).get("nodes") or [])}
+        if self.initiative and self.initiative in initiatives:
+            status = ((project.get("status") or {}).get("type") or "").lower()
+            return 3 if status in CLOSED_PROJECT_STATES else 2
+        return 4
 
     def collect(self, issue_filter=None):
+        """Return (ranked Tickets, skipped (issue, reason, unroutable))."""
         issues = self.linear.issues(self.team)
         if issue_filter:
             issues = [i for i in issues if i.get("identifier") == issue_filter]
             if not issues:
-                return [], [({"identifier": issue_filter}, "not found in Backlog or Todo")]
+                return [], [({"identifier": issue_filter},
+                             "not found in Backlog or Todo", False)]
         ranked, skipped = [], []
         for issue in issues:
             reason = self.skip_reason(issue, issue_filter)
             if reason:
-                skipped.append((issue, reason))
+                skipped.append((issue, reason, False))
                 continue
             repo, entry, refusal = self.registry.route(issue)
             if refusal:
-                skipped.append((issue, refusal))
+                skipped.append((issue, refusal, True))
                 continue
-            ranked.append(Ticket(issue, repo, entry))
-        ranked.sort(key=lambda t: (t.priority or 5, t.issue.get("createdAt") or "",
-                                   t.identifier))
+            ranked.append(Ticket(issue, repo, entry, self.tier(issue)))
+        ranked.sort(key=lambda t: (t.tier, t.priority if t.priority else 5,
+                                   t.issue.get("createdAt") or "", t.identifier))
         return ranked, skipped
 
     def skip_reason(self, issue, issue_filter=None):
@@ -354,11 +521,12 @@ def pick_only(queue, issue_filter=None, out=print):
     out(f"Queue ({len(ranked)}):")
     for number, ticket in enumerate(ranked, 1):
         priority = ticket.issue.get("priority") or "none"
-        out(f"  {number}. {ticket.identifier}  {ticket.repo}  priority {priority}  {ticket.title}")
+        out(f"  {number}. {ticket.identifier}  Tier {ticket.tier}  {ticket.repo}  "
+            f"priority {priority}  {ticket.title}")
     if not ranked:
         out("  (none)")
     out(f"Skipped ({len(skipped)}):")
-    for issue, reason in skipped:
+    for issue, reason, _unroutable in skipped:
         out(f"  - {issue.get('identifier', '?')}: {reason}")
     if not skipped:
         out("  (none)")
@@ -416,7 +584,7 @@ def make_work_copy(ticket, work_root, clock=datetime.now):
 
 @dataclass
 class EngineResult:
-    status: str          # finished | quota-out | timed-out | error
+    status: str          # finished | quota-out | timed-out | turn-cap | error
     output: str = ""
 
 
@@ -428,13 +596,24 @@ class Engine:
         self.model = cfg.get("model", "deepseek-v4.1-flash:cloud")
         self.launch = cfg.get("launch") or DEFAULT_LAUNCH
         self.timeout = int(float(cfg.get("time_cap_minutes", 90)) * 60)
+        self.turn_cap = int(cfg.get("turn_cap", 150))
 
-    def build_argv(self, prompt):
+    def build_argv(self, prompt, system_extra="", settings_path=""):
         template = self.launch.replace("{model}", self.model)
-        return shlex.split(template) + [prompt]
+        argv = shlex.split(template)
+        extra = []
+        if settings_path:
+            extra += ["--settings", str(settings_path)]
+        if system_extra:
+            extra += ["--append-system-prompt", system_extra]
+        if self.turn_cap > 0:
+            extra += ["--max-turns", str(self.turn_cap)]
+        index = argv.index("-p") if "-p" in argv else len(argv)
+        argv[index:index] = extra
+        return argv + [prompt]
 
-    def run(self, prompt, worktree):
-        argv = self.build_argv(prompt)
+    def run(self, prompt, worktree, system_extra="", settings_path=""):
+        argv = self.build_argv(prompt, system_extra, settings_path)
         log("engine: " + " ".join(shlex.quote(a) for a in argv[:-1]) +
             f" <prompt {len(prompt)} chars>")
         try:
@@ -452,8 +631,60 @@ class Engine:
                 pass
             out, _ = proc.communicate()
             return EngineResult("timed-out", clip(out, 20000))
+        if proc.returncode != 0 and re.search(r"reached max turns|max turns", out, re.I):
+            return EngineResult("turn-cap", clip(out, 20000))
         status = "finished" if proc.returncode == 0 else "error"
         return EngineResult(status, clip(out, 20000))
+
+
+# ---------- Guides and the deny list (ADR 0009) ----------
+
+def protected_globs(patterns):
+    globs = []
+    for pattern in patterns:
+        p = str(pattern).strip().removeprefix("./").rstrip("/")
+        if not p:
+            continue
+        globs.append(p)
+        globs.append(p + "/**")
+    return list(dict.fromkeys(globs))
+
+
+def write_claude_settings(path, protected):
+    """Claude Code settings that deny what the model must never do. Deny wins over bypass."""
+    deny = ["Bash(git push:*)", "Bash(gh:*)", "Bash(curl:*)", "Bash(wget:*)",
+            "WebFetch", "WebSearch"]
+    for glob in protected_globs(protected):
+        deny += [f"Edit({glob})", f"Write({glob})", f"NotebookEdit({glob})"]
+    target = Path(path).expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps({"permissions": {"deny": list(dict.fromkeys(deny))}},
+                                 indent=2) + "\n")
+    return target
+
+
+def detect_stack(worktree):
+    for marker, stack in STACK_MARKERS:
+        if (Path(worktree) / marker).is_file():
+            return stack
+    return ""
+
+
+def shared_system_prompt(guides_dir, worktree):
+    """Shared Familiar rules, Nightly's rules and the repo's Stack guide (never in the repo)."""
+    parts = []
+    rules = Path(guides_dir) / "rules.md"
+    if rules.is_file():
+        parts.append("## Shared rules (Familiar and Nightly)\n" +
+                     clip(rules.read_text(errors="replace"), 8000))
+    parts.append(NIGHTLY_RULES)
+    stack = detect_stack(worktree)
+    if stack:
+        guide = Path(guides_dir) / f"{stack}.md"
+        if guide.is_file():
+            parts.append(f"## Stack guide ({stack})\n" +
+                         clip(guide.read_text(errors="replace"), 8000))
+    return "\n\n".join(parts)
 
 
 def repo_rules(worktree):
@@ -537,6 +768,7 @@ class GateResult:
     ok: bool
     reason: str = ""
     output: str = ""
+    oversized: list = field(default_factory=list)   # commits over 100 counted lines
 
 
 class Gates:
@@ -545,36 +777,54 @@ class Gates:
     def __init__(self, cfg=None):
         self.cfg = cfg or {}
 
+    def commits(self, wc):
+        code, out = git(["log", "--format=%h", "origin/main..HEAD"], wc.path)
+        return out.split() if code == 0 else []
+
+    def commit_lines(self, wc, sha):
+        code, stats = git(["show", "--numstat", "--format=", sha], wc.path)
+        return counted_lines(stats) if code == 0 else 0
+
     def check(self, wc, entry):
         code, out = git(["status", "--porcelain", "--untracked-files=no"], wc.path)
         if code != 0:
             return GateResult(False, "git status failed", out)
         if out.strip():
             return GateResult(False, "uncommitted changes", out)
-        code, out = git(["rev-list", "--count", "origin/main..HEAD"], wc.path)
-        if code != 0 or not out.strip().isdigit() or int(out.strip()) == 0:
+        commits = self.commits(wc)
+        if not commits:
             return GateResult(False, "no commits", out)
         code, numstat = git(["diff", "--numstat", "origin/main...HEAD"], wc.path)
         if code != 0:
             return GateResult(False, "git diff failed", numstat)
-        changed = 0
-        for line in numstat.splitlines():
-            parts = line.split("\t")
-            if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
-                changed += int(parts[0]) + int(parts[1])
-        limit = int(entry.get("max_changed_lines") or self.cfg.get("max_changed_lines", 300))
+        limit = int(entry.get("max_changed_lines")
+                    or self.cfg.get("max_changed_lines", DEFAULT_MAX_LINES))
+        changed = counted_lines(numstat)
         if changed > limit:
             return GateResult(False, f"the PR has {changed} changed lines (limit {limit})",
                               numstat)
+        oversized = []
+        for sha in commits:
+            lines = self.commit_lines(wc, sha)
+            if lines > HARD_COMMIT_LINES:
+                return GateResult(
+                    False, f"commit {sha} has {lines} changed lines "
+                           f"(limit {HARD_COMMIT_LINES})")
+            if lines > SOFT_COMMIT_LINES:
+                oversized.append((sha, lines))
         code, names = git(["diff", "--name-only", "origin/main...HEAD"], wc.path)
         if code != 0:
             return GateResult(False, "git diff failed", names)
+        changed_paths = [name for name in names.splitlines() if name.strip()]
         patterns = entry.get("protected") or DEFAULT_PROTECTED
-        bad = [name for name in names.splitlines() if is_protected(name, patterns)]
+        bad = [name for name in changed_paths if is_protected(name, patterns)]
         if bad:
             return GateResult(False, "protected paths changed: " + ", ".join(bad))
+        if changed_paths and not all(is_docs(name) for name in changed_paths):
+            if not any(is_test_file(name) for name in changed_paths):
+                return GateResult(False, "no test file changed (and the diff is not docs only)")
         ok, out = run_checks(wc.path, entry)
-        return GateResult(ok, "" if ok else "checks failed", out)
+        return GateResult(ok, "" if ok else "checks failed", out, oversized)
 
 
 # ---------- Shipping: push, PR, CI ----------
@@ -593,9 +843,12 @@ class GitHub:
     def push(self, wc):
         return git(["push", "-u", "origin", wc.branch], wc.path, timeout=300)
 
-    def create_pr(self, wc, title, body):
-        code, out = run(["gh", "pr", "create", "--base", "main", "--head", wc.branch,
-                         "--title", title, "--body", body], wc.path, timeout=180)
+    def create_pr(self, wc, title, body, draft=False):
+        args = ["gh", "pr", "create", "--base", "main", "--head", wc.branch,
+                "--title", title, "--body", body]
+        if draft:
+            args.append("--draft")
+        code, out = run(args, wc.path, timeout=180)
         if code != 0:
             return PrResult(error=out)
         url = out.strip().splitlines()[-1] if out.strip() else ""
@@ -613,14 +866,72 @@ class GitHub:
         return False, out
 
 
+class Tracker:
+    """Every Linear write: comments, labels and state. Reads ids once per Night."""
+
+    def __init__(self, linear, cfg=None, dry_run=False):
+        self.linear = linear
+        self.cfg = cfg or {}
+        self.dry_run = dry_run
+        self.team = self.cfg.get("team", "LAG")
+        self.human = self.cfg.get("human_label", "ready-for-human")
+        self.todo = self.cfg.get("todo_state", "Todo")
+        self._labels = None
+        self._states = None
+
+    def meta(self):
+        if self._labels is None:
+            data = self.linear.team_meta(self.team)
+            self._labels = data.get("labels") or {}
+            self._states = data.get("states") or {}
+        return self._labels, self._states
+
+    def comment(self, issue, body):
+        if self.dry_run:
+            return False
+        self.linear.create_comment(issue["id"], body)
+        return True
+
+    def comment_once(self, issue, marker, body):
+        if any(marker in text for text in self.linear.comments(issue["id"])):
+            return False
+        return self.comment(issue, body)
+
+    def stopped(self, issue, reason, pr_url=""):
+        """The one Stopped outcome: ready-for-human, Todo, and a comment with the reason."""
+        if self.dry_run:
+            return
+        labels, states = self.meta()
+        current = [node.get("id") for node in
+                   ((issue.get("labels") or {}).get("nodes") or []) if node.get("id")]
+        if labels.get(self.human):
+            current.append(labels[self.human])
+        body = f"Nightly stopped this Ticket: {reason}"
+        if pr_url:
+            body += f"\n\nThe work is kept in draft PR {pr_url}."
+        else:
+            body += "\n\nNo change was pushed."
+        self.linear.update_issue(issue["id"], state_id=states.get(self.todo),
+                                 label_ids=list(dict.fromkeys(current)))
+        self.linear.create_comment(issue["id"], body)
+
+
+def repo_missing_body(reason):
+    return f"""{REPO_MISSING_MARKER}
+Nightly skipped this Ticket: {reason}.
+
+Add a `repo:<name>` label (or put the Ticket's Linear project in the Registry) so Nightly
+can route it. Nightly skips it again until then; this comment is posted once."""
+
+
 def commit_log(wc):
     code, out = git(["log", "--oneline", "--no-decorate", "origin/main..HEAD"], wc.path)
     return out if code == 0 else ""
 
 
-def pr_body(ticket, wc, checks_output):
+def pr_body(ticket, wc, checks_output, oversized=None, draft_note=""):
     commits = commit_log(wc)
-    return f"""## What changed
+    body = f"""## What changed
 
 {commits or '(no commit log available)'}
 
@@ -632,6 +943,13 @@ Fixes {ticket.identifier}: {ticket.title}
 
 {checks_output or '(no checks defined)'}
 """
+    if oversized:
+        body += "\n## Oversized commits\n\n" + "\n".join(
+            f"- {sha}: {lines} changed lines (over {SOFT_COMMIT_LINES})"
+            for sha, lines in oversized) + "\n"
+    if draft_note:
+        body += f"\n## Draft\n\n{draft_note}\n"
+    return body
 
 
 # ---------- Attempt ----------
@@ -642,44 +960,80 @@ class Outcome:
     kind: str
     reason: str = ""
     pr_url: str = ""
+    branch: str = ""
 
 
 class Attempt:
-    """One Ticket end to end, in a fresh work copy. No merge in M1."""
+    """One Ticket end to end, in a fresh work copy. No merge in M2."""
 
-    def __init__(self, config, engine, gates, github, work_root, dry_run=False, clock=datetime.now):
+    def __init__(self, config, engine, gates, github, work_root, tracker=None,
+                 guides_dir=None, settings_path=None, dry_run=False, clock=datetime.now):
         self.config = config
         self.engine = engine
         self.gates = gates
         self.github = github
         self.work_root = work_root
+        self.tracker = tracker
         self.dry_run = dry_run
         self.clock = clock
         self.gate_cfg = config.get("gates") or {}
         self.github_cfg = config.get("github") or {}
+        self.guides_dir = guides_dir or guides_dir_for(config)
+        self.settings_path = settings_path or claude_settings_path_for(config)
+
+    def commits_ahead(self, wc):
+        code, out = git(["rev-list", "--count", "origin/main..HEAD"], wc.path)
+        return int(out.strip()) if code == 0 and out.strip().isdigit() else 0
+
+    def stop(self, ticket, wc, reason, pr_url=""):
+        """Stopped: keep the work (draft PR), then write the one Linear outcome."""
+        pr = pr_url
+        if not self.dry_run and wc is not None:
+            if self.commits_ahead(wc) and not pr:
+                code, out = self.github.push(wc)
+                if code != 0:
+                    reason += "; push failed: " + clip(out, 300)
+                else:
+                    title = f"Fixes {ticket.identifier}: {ticket.title}"[:140]
+                    body = pr_body(ticket, wc, "", draft_note=reason)
+                    made = self.github.create_pr(wc, title, body, draft=True)
+                    if made.url:
+                        pr = made.url
+                    else:
+                        reason += "; draft PR failed: " + clip(made.error, 300)
+        if self.tracker is not None:
+            self.tracker.stopped(ticket.issue, reason, pr)
+        branch = wc.branch if wc is not None else ""
+        log(f"{ticket.identifier}: stopped - {reason}" + (f" ({pr})" if pr else ""))
+        return Outcome(ticket.identifier, "stopped", reason, pr, branch)
 
     def run(self, ticket):
         try:
             wc = make_work_copy(ticket, self.work_root, clock=self.clock)
         except AttemptError as e:
-            return Outcome(ticket.identifier, "stopped", str(e))
+            return self.stop(ticket, None, str(e))
         log(f"work copy: {wc.path} (branch {wc.branch})")
+        protected = ticket.entry.get("protected") or DEFAULT_PROTECTED
+        write_claude_settings(self.settings_path, protected)
         setup = ticket.entry.get("setup")
         if isinstance(setup, str) and setup.strip():
             code, out = run([SHELL, "-lc", setup], wc.path, timeout=900,
                             extra_env=checks_env(wc.path))
             if code != 0:
                 log(f"{ticket.identifier}: repository setup failed\n{clip(out, 2000)}")
-                return Outcome(ticket.identifier, "stopped",
-                               "repository setup failed")
+                return self.stop(ticket, wc, "repository setup failed")
         prompt = build_prompt(ticket)
         rules = repo_rules(str(wc.path))
         if rules:
             prompt += f"\n\nRepo rules - follow them:\n{rules}"
-        result = self.engine.run(prompt, str(wc.path))
+        system_extra = shared_system_prompt(self.guides_dir, str(wc.path))
+        result = self.engine.run(prompt, str(wc.path), system_extra,
+                                 str(self.settings_path))
         if result.status != "finished":
-            return Outcome(ticket.identifier, "stopped",
-                           f"the engine ended as {result.status}")
+            reason = {"timed-out": "the Attempt hit its time cap",
+                      "turn-cap": "the Attempt hit its turn cap"}.get(
+                          result.status, f"the engine ended as {result.status}")
+            return self.stop(ticket, wc, reason)
         gate = self.gates.check(wc, ticket.entry)
         fix_rounds = int(self.gate_cfg.get("fix_rounds", 2))
         fixes = 0
@@ -687,24 +1041,26 @@ class Attempt:
             fixes += 1
             log(f"{ticket.identifier}: checks failed; fix round {fixes}/{fix_rounds}")
             result = self.engine.run(
-                build_fix_prompt(ticket, "checks failed", gate.output), str(wc.path))
+                build_fix_prompt(ticket, "checks failed", gate.output), str(wc.path),
+                system_extra, str(self.settings_path))
             if result.status != "finished":
-                return Outcome(ticket.identifier, "stopped",
-                               f"the fix round ended as {result.status}")
+                return self.stop(ticket, wc,
+                                 f"the fix round ended as {result.status}")
             gate = self.gates.check(wc, ticket.entry)
         if not gate.ok:
-            return Outcome(ticket.identifier, "stopped", gate.reason)
+            return self.stop(ticket, wc, gate.reason)
         if self.dry_run:
             return Outcome(ticket.identifier, "dry-run",
-                           "gates passed; nothing was pushed")
+                           "gates passed; nothing was pushed", branch=wc.branch)
         code, out = self.github.push(wc)
         if code != 0:
-            return Outcome(ticket.identifier, "stopped", "push failed: " + clip(out, 500))
+            return self.stop(ticket, wc, "push failed: " + clip(out, 500))
         title = f"Fixes {ticket.identifier}: {ticket.title}"[:140]
-        pr = self.github.create_pr(wc, title, pr_body(ticket, wc, gate.output))
+        pr = self.github.create_pr(wc, title,
+                                   pr_body(ticket, wc, gate.output, gate.oversized))
         if not pr.url:
-            return Outcome(ticket.identifier, "stopped",
-                           "PR creation failed: " + clip(pr.error, 500))
+            return self.stop(ticket, wc,
+                             "PR creation failed: " + clip(pr.error, 500))
         log(f"{ticket.identifier}: PR {pr.url}")
         if ticket.entry.get("require_ci", True):
             ci_fixes = int(float(self.github_cfg.get("ci_fix_rounds", 1)))
@@ -713,22 +1069,23 @@ class Attempt:
                 if ok:
                     break
                 if number == ci_fixes:
-                    return Outcome(ticket.identifier, "stopped",
-                                   "CI failed: " + clip(ci_out, 800), pr.url)
+                    return self.stop(ticket, wc,
+                                     "CI failed: " + clip(ci_out, 800), pr.url)
                 log(f"{ticket.identifier}: CI failed; one fix round")
                 result = self.engine.run(
-                    build_fix_prompt(ticket, "CI failed", ci_out), str(wc.path))
+                    build_fix_prompt(ticket, "CI failed", ci_out), str(wc.path),
+                    system_extra, str(self.settings_path))
                 if result.status != "finished":
-                    return Outcome(ticket.identifier, "stopped",
-                                   f"the CI fix round ended as {result.status}", pr.url)
+                    return self.stop(ticket, wc,
+                                     f"the CI fix round ended as {result.status}", pr.url)
                 gate = self.gates.check(wc, ticket.entry)
                 if not gate.ok:
-                    return Outcome(ticket.identifier, "stopped", gate.reason, pr.url)
+                    return self.stop(ticket, wc, gate.reason, pr.url)
                 code, out = self.github.push(wc)
                 if code != 0:
-                    return Outcome(ticket.identifier, "stopped",
-                                   "push failed: " + clip(out, 500), pr.url)
-        return Outcome(ticket.identifier, "green-pr", "", pr.url)
+                    return self.stop(ticket, wc,
+                                     "push failed: " + clip(out, 500), pr.url)
+        return Outcome(ticket.identifier, "green-pr", "", pr.url, wc.branch)
 
 
 # ---------- Night supervisor ----------
@@ -744,7 +1101,7 @@ def parse_hhmm(value, name):
 class Night:
     """The window, the 45-minute rule and the serial Attempt loop."""
 
-    def __init__(self, config, queue, engine, gates, github, work_root,
+    def __init__(self, config, queue, engine, gates, github, work_root, tracker=None,
                  clock=datetime.now, dry_run=False, issue=None, log_fn=log):
         self.config = config
         self.queue = queue
@@ -752,11 +1109,14 @@ class Night:
         self.gates = gates
         self.github = github
         self.work_root = work_root
+        self.tracker = tracker
         self.clock = clock
         self.dry_run = dry_run
         self.issue = issue or None
         self.log = log_fn
         self.attempted = set()
+        self.guides_dir = guides_dir_for(config)
+        self.settings_path = claude_settings_path_for(config)
 
     def run(self):
         night = self.config.get("night") or {}
@@ -779,7 +1139,10 @@ class Night:
             return 0
         self.log(f"Night window {now:%Y-%m-%d %H:%M} -> {end_at:%Y-%m-%d %H:%M}")
 
+        brake_count = int(night.get("brake_count", 3))
         outcomes = []
+        stopped_in_row = 0
+        exit_code = 0
         while True:
             now = self.clock()
             if now >= end_at:
@@ -791,29 +1154,49 @@ class Night:
                 break
             ranked, skipped = self.queue.collect(self.issue)
             ranked = [t for t in ranked if t.identifier not in self.attempted]
-            for issue, reason in skipped:
+            for issue, reason, unroutable in skipped:
                 self.log(f"skip {issue.get('identifier', '?')}: {reason}")
+                if unroutable and self.tracker is not None and not self.issue:
+                    self.tracker.comment_once(
+                        issue, REPO_MISSING_MARKER, repo_missing_body(reason))
             if not ranked:
                 self.log("no ready Ticket left")
                 break
             ticket = ranked[0]
             self.attempted.add(ticket.identifier)
-            self.log(f"Attempt {len(outcomes) + 1}: {ticket.identifier} -> {ticket.repo}")
+            self.log(f"Attempt {len(outcomes) + 1}: {ticket.identifier} "
+                     f"(Tier {ticket.tier}) -> {ticket.repo}")
             attempt = Attempt(self.config, self.engine, self.gates, self.github,
-                              self.work_root, dry_run=self.dry_run, clock=self.clock)
+                              self.work_root, tracker=self.tracker,
+                              guides_dir=self.guides_dir,
+                              settings_path=self.settings_path,
+                              dry_run=self.dry_run, clock=self.clock)
             outcome = attempt.run(ticket)
             outcomes.append(outcome)
             if outcome.kind == "green-pr":
+                stopped_in_row = 0
                 self.log(f"{outcome.ticket}: green PR {outcome.pr_url}")
+            elif outcome.kind == "shipped":
+                stopped_in_row = 0
+                self.log(f"{outcome.ticket}: shipped")
+            elif outcome.kind == "paused":
+                self.log(f"{outcome.ticket}: paused (does not count toward the Brake)")
             else:
+                if outcome.kind == "stopped":
+                    stopped_in_row += 1
                 self.log(f"{outcome.ticket}: {outcome.kind}" +
                          (f" ({outcome.reason})" if outcome.reason else ""))
+            if stopped_in_row >= brake_count:
+                self.log(f"Brake: {stopped_in_row} Stopped Attempts in a row; "
+                         "the Night ends")
+                exit_code = 1
+                break
         green = sum(1 for o in outcomes if o.kind == "green-pr")
         dry = sum(1 for o in outcomes if o.kind == "dry-run")
         stopped = sum(1 for o in outcomes if o.kind == "stopped")
         self.log(f"Night done: {len(outcomes)} Attempts, {green} green PRs, "
                  f"{dry} dry-run, {stopped} stopped")
-        return 0
+        return exit_code
 
 
 # ---------- Lock and main ----------
@@ -869,7 +1252,8 @@ def main(argv=None):
             return 2
         registry = Registry(setting(env, "NIGHTLY_REGISTRY",
                                     config.get("registry") or default_registry_path()))
-        queue = Queue(Linear(linear_key), registry, config.get("linear"))
+        linear = Linear(linear_key)
+        queue = Queue(linear, registry, config.get("linear"))
         if args.pick_only:
             return pick_only(queue, args.issue or None)
         want = setting(env, "NIGHTLY_HOST", "")
@@ -890,11 +1274,13 @@ def main(argv=None):
             night_id = "nightly-" + datetime.now().strftime("%m%d")
             open_log(os.environ.get("NIGHTLY_LOG_DIR") or paths.get("log_dir",
                       "~/Library/Logs/nightly"), night_id)
-            log(f"Nightly M1 on {here}; config {args.config}; dry_run={args.dry_run}")
+            log(f"Nightly M2 on {here}; config {args.config}; dry_run={args.dry_run}")
+            tracker = Tracker(linear, config.get("linear"), dry_run=args.dry_run)
             night = Night(config, queue, Engine(config.get("engine")),
                           Gates(config.get("gates")), GitHub(config.get("github")),
                           os.environ.get("NIGHTLY_WORK_ROOT") or paths.get("work_root",
-                          "~/nightly-work"), dry_run=args.dry_run, issue=args.issue or None)
+                          "~/nightly-work"), tracker=tracker, dry_run=args.dry_run,
+                          issue=args.issue or None)
             return night.run()
         finally:
             lock.release()
