@@ -28,12 +28,32 @@ Shortcut (00:01) -> bin/start.sh -> rex new nightly-MMDD --keep-open -> nightly.
              unroutable Ticket: one comment naming the missing repo: label
   work:      fresh worktree from origin/main on nightly/<id>-<slug>
              Paused Ticket: a fresh worktree from its pushed branch + Handoff
+  plan:      one read-only engine call before any code (--max-turns 30, 10 min,
+             --disallowedTools Bash,Edit,MultiEdit,Write,NotebookEdit), JSON units
+             with title, delivers, files, est_lines, depends_on (from 1), test_target
+             Heim/agents/planlib.py validates it (shared with Familiar):
+             at most 5 units, no cycle, each <= unit_margin_pct (60%) of the PR
+             limit, independent units share no file, every unit names a test
+             target, depends_on counts from 1; one retry, then Stopped
+             one unit runs as today; several: the plan is recorded on the parent
+             first (nightly:plan-units), then Sub-tickets are created from it, each
+             with a nightly:unit line and blocking edges; every Queue pass repairs
+             missing units and edges (ADR 0014)
+             independent units run the same Night from origin/main, dependent
+             units wait for the blocker to merge
   engine:    ollama launch claude ... --settings <deny list> --max-turns 150
              --append-system-prompt <shared rules + Stack guide> -p <prompt>
   pause:     quota out or 06:00 mid-Attempt -> push the branch, post the Pause marker,
              wait for the balance reset (or retry every 10 min), resume it first
   split:     PR-size Gate refuses or the model says NIGHTLY_SPLIT:
-             at most 5 Sub-tickets under the parent, worked the same Night
+             same unit JSON and planlib validation as the plan, 2-5 units,
+             recorded and created the same way, worked the same Night
+             a Sub-ticket is never planned or split again (depth stays 1)
+  parent:    closes only when every planned Sub-ticket is Done (a green PR is
+             not enough)
+  cap:       at most 3 unmerged Nightly PRs per repo (gates.max_open_prs);
+             units wait at the cap and stay ready for the next Night; a dry run
+             reads the same count
   gates:     commits exist, no uncommitted tracked changes, protected paths,
              PR <= max_changed_lines, each commit <= 200 counted lines,
              a test change unless docs only, repo checks (2 fix rounds)
@@ -66,6 +86,7 @@ Shortcut (00:01) -> bin/start.sh -> rex new nightly-MMDD --keep-open -> nightly.
 | `bin/start.sh` | Host + lock check, then one Rex session. The Shortcut calls only this |
 | `tests/` | A whole Night in-process: fake Linear, fake engine, bare git origin, fake gh, fake quota, fake clock |
 | `tests/fixtures/` | The real `/api/balance` response and the documented quota-out text |
+| `../planlib.py` | Plan JSON parsing and validation, shared with Familiar (in Heim, next to the Registry) |
 
 Repos and their Gates live in the shared Registry, `Heim/agents/repos.toml`, outside
 this repo and outside every work copy. Docs, ADRs and CONTEXT.md live one folder up,
@@ -137,6 +158,13 @@ python3.13 -m unittest discover -s tests -v
 The tests run a whole Night in-process with fakes at the edges only. They assert
 outcomes: what reached the bare origin, which PRs the fake `gh` saw, what Linear holds,
 what the Night report says. No Ollama, Linear or GitHub call is made.
+`PlanTest` and `PlanValidateTest` cover the plan call, its validation and the split
+into units; the validator under test is the real `Heim/agents/planlib.py`.
+`PlanHardeningTest` keeps the review scenarios A-H: the parent stays open on green PRs,
+the unit is read back from Linear, a Linear failure halfway is repaired, the fallback
+split is validated, a dry run waits at the cap, depends_on 0 is rejected, a non-JSON
+plan is retried, and the plan call is short, read-only and leaves nothing behind.
+Nightly's own git commands need a git identity; the Mac mini has one.
 
 `tests/fixtures/balance-legacy.json` is a real `/api/balance` response. Pause detection
 also reads that endpoint after an engine error, so it does not rely on the error text

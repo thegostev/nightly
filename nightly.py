@@ -8,9 +8,11 @@ Flow:
   -> ranks Paused Tickets first, then Tier, then Linear priority, then age
   -> routes it through the shared Registry (Heim/agents/repos.toml)
   -> makes a fresh Work copy from origin/main on a new branch (or the Paused branch)
+  -> plans first: one read-only JSON call, validated by Heim/agents/planlib.py
+     one unit runs as before; several units become Sub-tickets with blocking edges
   -> runs Claude Code headless on Ollama with shared Guides and a deny list
   -> quota out or the end of the Night Pauses: branch pushed, Pause comment, no PR
-  -> a Ticket too big for one PR is split into at most 5 Sub-tickets
+  -> a unit still too big is split into at most 5 Sub-tickets (post-hoc fallback)
   -> Gates: commits, per-commit size, protected paths, PR size, a test change
   -> pushes the branch, opens a PR (draft when Stopped), waits for green CI
   -> rebases on main, rechecks, squash-merges, deploys and runs the Smoke test
@@ -27,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import importlib.util
 import json
 import os
 import re
@@ -63,8 +66,16 @@ REPO_MISSING_MARKER = "<!-- nightly:missing-repo -->"
 PAUSE_MARKER = "<!-- nightly:paused -->"
 SHIPPED_MARKER = "<!-- nightly:shipped -->"
 SPLIT_MARKER = "<!-- nightly:split -->"
+PLAN_MARKER = "<!-- nightly:plan -->"
 PARENT_CLOSED_MARKER = "<!-- nightly:parent-closed -->"
 SPLIT_SIGNAL = "NIGHTLY_SPLIT:"
+PLAN_SIGNAL = "NIGHTLY_PLAN"
+UNIT_TAG = "nightly:unit"              # machine line in a Sub-ticket description (ADR 0013)
+PLAN_UNITS_TAG = "nightly:plan-units"  # machine line in the parent's plan comment (ADR 0014)
+DEFAULT_MAX_OPEN_PRS = 3             # unmerged Nightly PRs per repo (ADR 0013)
+DEFAULT_PLAN_TURN_CAP = 30           # the plan call reads; it needs far fewer turns than work
+DEFAULT_PLAN_TIME_CAP_MINUTES = 10
+DEFAULT_PLAN_DISALLOWED = ["Bash", "Edit", "MultiEdit", "Write", "NotebookEdit"]
 DEFAULT_BALANCE_URL = "http://localhost:11434/api/balance"
 DEFAULT_SMOKE_RETRIES = 2                # retries after the first Smoke test try
 DEFAULT_SMOKE_WAIT = 10                  # seconds between Smoke test tries
@@ -121,6 +132,39 @@ def log(message):
 def clip(text, n=8000):
     text = str(text or "")
     return text if len(text) <= n else text[:n] + f"\n...[{len(text) - n} chars cut]..."
+
+
+def clip_tail(text, n=20000):
+    """Keep the end: the model's final answer and every engine error sit there."""
+    text = str(text or "")
+    return text if len(text) <= n else f"...[{len(text) - n} chars cut]...\n" + text[-n:]
+
+
+def tagged_line(tag, data):
+    """One machine-readable line in a code block, kept verbatim by Linear Markdown."""
+    return f"```\n{tag} {json.dumps(data, separators=(',', ':'), sort_keys=True)}\n```"
+
+
+def read_tagged(tag, *texts):
+    """The JSON after the last `tag` line in the texts; None when absent or unreadable."""
+    found = None
+    for text in texts:
+        for line in str(text or "").splitlines():
+            line = line.strip()
+            if not line.startswith(tag + " "):
+                continue
+            try:
+                found = json.loads(line[len(tag) + 1:])
+            except ValueError:
+                continue
+    return found
+
+
+def plan_units_from(bodies):
+    """The recorded plan of a split parent: planlib units, depends_on 0-based."""
+    data = read_tagged(PLAN_UNITS_TAG, *bodies)
+    units = data.get("units") if isinstance(data, dict) else None
+    return units if isinstance(units, list) and units else None
 
 
 def open_log(log_dir, night_id):
@@ -184,6 +228,30 @@ def default_registry_path():
     if len(HERE.parents) > 1:
         return str(HERE.parents[1] / "repos.toml")
     return "repos.toml"
+
+
+def planlib_path(config=None):
+    """The shared plan validator in Heim/agents, next to the Registry (ADR 0004)."""
+    paths = (config or {}).get("paths") or {}
+    explicit = (os.environ.get("NIGHTLY_PLANLIB") or paths.get("planlib") or "")
+    if explicit:
+        return Path(explicit).expanduser()
+    if len(HERE.parents) > 1:
+        return HERE.parents[1] / "planlib.py"
+    return HERE / "planlib.py"
+
+
+def load_planlib(config=None):
+    """Load Heim/agents/planlib.py by path; one copy, no vendored duplicate."""
+    path = planlib_path(config)
+    if not path.is_file():
+        raise SetupError(f"shared plan validation not found: {path}")
+    spec = importlib.util.spec_from_file_location("heim_planlib", path)
+    if spec is None or spec.loader is None:
+        raise SetupError(f"could not load shared plan validation: {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 # ---------- shell ----------
@@ -460,9 +528,10 @@ class Linear:
           issue(id: $id) {
             children(first: 50) {
               nodes {
-                id identifier
+                id identifier title description
                 state { type name }
                 comments(last: 100) { nodes { body } }
+                inverseRelations(first: 20) { nodes { type issue { identifier } } }
               }
             }
           }
@@ -472,15 +541,26 @@ class Linear:
         return ((issue.get("children") or {}).get("nodes") or [])
 
     def create_issue(self, inputs):
-        """Create one Sub-ticket; return its identifier, or raise SetupError."""
+        """Create one Sub-ticket; return {id, identifier}, or raise SetupError."""
         query = """mutation($input: IssueCreateInput!) {
           issueCreate(input: $input) { success issue { id identifier } }
         }"""
         data = self._query(query, {"input": inputs})
         result = (data.get("data") or {}).get("issueCreate") or {}
-        if not result.get("success"):
+        issue = result.get("issue") or {}
+        if not result.get("success") or not issue.get("id"):
             raise SetupError("Linear refused to create a Sub-ticket")
-        return (result.get("issue") or {}).get("identifier", "")
+        return {"id": issue["id"], "identifier": issue.get("identifier", "")}
+
+    def create_relation(self, blocker_id, blocked_id):
+        """Make one issue block another (ADR 0011 dependent units wait)."""
+        query = """mutation($input: IssueRelationCreateInput!) {
+          issueRelationCreate(input: $input) { success }
+        }"""
+        data = self._query(query, {"input": {
+            "issueId": blocker_id, "relatedIssueId": blocked_id, "type": "blocks"}})
+        if not ((data.get("data") or {}).get("issueRelationCreate") or {}).get("success"):
+            raise SetupError("Linear refused to add the blocking edge")
 
     def project_update(self, project_id, body):
         query = """mutation($input: ProjectUpdateCreateInput!) {
@@ -577,6 +657,7 @@ class Ticket:
     repo: str
     entry: dict
     tier: int = 4
+    unit: dict | None = None       # the plan unit this Attempt delivers
 
     @property
     def identifier(self):
@@ -649,6 +730,13 @@ class Queue:
         for issue in issues:
             reason = self.skip_reason(issue, issue_filter)
             if reason:
+                if reason.startswith("open children") and issue.get("id"):
+                    # A split parent is repaired and closed from its recorded plan
+                    # (ADR 0014), also while some of its Sub-tickets are open.
+                    bodies = self.linear.comments(issue["id"])
+                    if any(SPLIT_MARKER in body for body in bodies):
+                        issue["_comments"] = bodies
+                        issue["_split_parent"] = True
                 skipped.append((issue, reason, False))
                 continue
             repo, entry, refusal = self.registry.route(issue)
@@ -822,8 +910,13 @@ class Engine:
         self.launch = cfg.get("launch") or DEFAULT_LAUNCH
         self.timeout = int(float(cfg.get("time_cap_minutes", 90)) * 60)
         self.turn_cap = int(cfg.get("turn_cap", 150))
+        plan_minutes = float(cfg.get("plan_time_cap_minutes", DEFAULT_PLAN_TIME_CAP_MINUTES))
+        self.plan_timeout = min(self.timeout, int(plan_minutes * 60))
+        self.plan_turn_cap = int(cfg.get("plan_turn_cap", DEFAULT_PLAN_TURN_CAP))
+        tools = cfg.get("plan_disallowed_tools", DEFAULT_PLAN_DISALLOWED)
+        self.plan_disallowed = [str(tool).strip() for tool in tools if str(tool).strip()]
 
-    def build_argv(self, prompt, system_extra="", settings_path=""):
+    def build_argv(self, prompt, system_extra="", settings_path="", plan=False):
         template = self.launch.replace("{model}", self.model)
         argv = shlex.split(template)
         extra = []
@@ -831,15 +924,20 @@ class Engine:
             extra += ["--settings", str(settings_path)]
         if system_extra:
             extra += ["--append-system-prompt", system_extra]
-        if self.turn_cap > 0:
-            extra += ["--max-turns", str(self.turn_cap)]
+        turn_cap = self.plan_turn_cap if plan else self.turn_cap
+        if turn_cap > 0:
+            extra += ["--max-turns", str(turn_cap)]
+        if plan and self.plan_disallowed:
+            # The plan call cannot change files: no shell, no editing tools.
+            extra += ["--disallowedTools", ",".join(self.plan_disallowed)]
         index = argv.index("-p") if "-p" in argv else len(argv)
         argv[index:index] = extra
         return argv + [prompt]
 
-    def run(self, prompt, worktree, system_extra="", settings_path="", timeout=None):
-        argv = self.build_argv(prompt, system_extra, settings_path)
-        limit = int(timeout or self.timeout)
+    def run(self, prompt, worktree, system_extra="", settings_path="", timeout=None,
+            plan=False):
+        argv = self.build_argv(prompt, system_extra, settings_path, plan=plan)
+        limit = int(timeout or (self.plan_timeout if plan else self.timeout))
         log("engine: " + " ".join(shlex.quote(a) for a in argv[:-1]) +
             f" <prompt {len(prompt)} chars>")
         try:
@@ -856,13 +954,13 @@ class Engine:
             except OSError:
                 pass
             out, _ = proc.communicate()
-            return EngineResult("timed-out", clip(out, 20000))
+            return EngineResult("timed-out", clip_tail(out, 20000))
         if proc.returncode != 0 and re.search(r"reached max turns|max turns", out, re.I):
-            return EngineResult("turn-cap", clip(out, 20000))
+            return EngineResult("turn-cap", clip_tail(out, 20000))
         if proc.returncode != 0 and QUOTA_OUT.search(out):
-            return EngineResult("quota-out", clip(out, 20000))
+            return EngineResult("quota-out", clip_tail(out, 20000))
         status = "finished" if proc.returncode == 0 else "error"
-        return EngineResult(status, clip(out, 20000))
+        return EngineResult(status, clip_tail(out, 20000))
 
 
 # ---------- Guides and the deny list (ADR 0009) ----------
@@ -924,16 +1022,72 @@ def repo_rules(worktree):
     return "\n\n".join(parts)
 
 
+def _unit_rules(max_units, limit, margin_pct, rejection=""):
+    """The unit shape both the plan and the fallback split ask for (one schema)."""
+    cap = int(float(limit) * margin_pct / 100)
+    retry = ""
+    if rejection:
+        retry = (f"\nA previous answer was rejected: {clip(rejection, 1000)}\n"
+                 "Return a corrected list that fixes every one of those problems.\n")
+    return f"""- At most {max_units} units.
+- Each unit is one behaviour end to end, with its tests, and passes the repo checks alone.
+- Each unit estimates at most {cap} counted lines ({margin_pct:g}% of the {limit}-line PR limit).
+- Independent units may run in parallel and must not share a file. A unit that needs
+  another must list it in depends_on.
+- Order the work: data and schema, then logic, then wiring, then docs.
+- Every unit names the test file or command that proves it (test_target), unless every
+  file it touches is documentation.
+{retry}
+Reply with only JSON, no Markdown fence and no other text:
+{{"units": [{{"title": "...", "delivers": "...", "files": ["path/to/code.py"], "est_lines": 120, "depends_on": [], "test_target": "tests/test_x.py"}}]}}
+
+depends_on lists the numbers of earlier units, counted from 1 (1, 2, ...), that must merge
+first; use [] when independent. Never use 0."""
+
+
+def build_plan_prompt(ticket, max_units, limit, rules="", rejection="", margin_pct=60):
+    """The one read-only plan call before any code (ADR 0013)."""
+    return f"""{PLAN_SIGNAL}
+You are planning before any code is written. This is a read-only step: read the code,
+but do not edit, create or delete a file, do not commit, and do not push.
+
+Ticket {ticket.identifier}: {ticket.title}
+
+{clip(ticket.description, 20000)}
+
+{rules}
+
+Break this Ticket into the units that each ship alone in one PR. One unit is the right
+answer when the Ticket fits one PR.
+{_unit_rules(max_units, limit, margin_pct, rejection)}"""
+
+
+def unit_block(unit, limit):
+    """The planned unit, for the work prompt and the Handoff."""
+    if not unit:
+        return ""
+    files = ", ".join(unit.get("files") or []) or "(the plan named no files)"
+    return f"""This Attempt delivers one planned unit: {unit.get('title', '')}
+What it delivers: {unit.get('delivers', '')}
+Files in the plan: {files}
+Test target: {unit.get('test_target') or '(the plan named none)'}
+Estimated size: {unit.get('est_lines', 0)} counted lines (PR limit {limit}).
+Work only this unit. Leave the rest of the Ticket to its other units.
+
+"""
+
+
 def build_prompt(ticket):
     protected = ", ".join(ticket.entry.get("protected") or DEFAULT_PROTECTED)
     limit = int(ticket.entry.get("max_changed_lines") or DEFAULT_MAX_LINES)
+    unit_text = unit_block(ticket.unit, limit)
     return f"""You are Nightly, Alex's overnight developer. Work alone in this work copy and finish the Ticket with a clean, tested change.
 
 Ticket {ticket.identifier}: {ticket.title}
 
 {clip(ticket.description, 20000)}
 
-Rules:
+{unit_text}Rules:
 - This folder is a fresh work copy on a new branch from origin/main. Work only here.
 - Write the failing test first when the repo has a test setup, then the code (test-first).
 - Commit after every green step with a clear message; keep each commit under 100 changed lines.
@@ -955,9 +1109,9 @@ Output to work from:
 {clip(output, 12000)}"""
 
 
-def build_split_prompt(ticket, max_subtickets, reason):
-    limit = int(ticket.entry.get("max_changed_lines") or DEFAULT_MAX_LINES)
-    return f"""Split Ticket {ticket.identifier} into at most {max_subtickets} Sub-tickets.
+def build_split_prompt(ticket, max_units, reason, limit, rejection="", margin_pct=60):
+    """Fallback split after the work did not fit: same unit schema as the plan."""
+    return f"""Split Ticket {ticket.identifier} into 2 to {max_units} units.
 
 Ticket {ticket.identifier}: {ticket.title}
 
@@ -965,12 +1119,10 @@ Ticket {ticket.identifier}: {ticket.title}
 
 Why it must be split: {reason}
 
-Each Sub-ticket must deliver one specific, finished thing that can ship on its own in
-one PR of at most {limit} changed lines and pass the repo checks. Order them so the
-first does not depend on a later one. Never propose a Sub-ticket of a Sub-ticket.
+Each unit becomes a Sub-ticket that ships alone in one PR. Never propose a unit of a unit.
+{_unit_rules(max_units, limit, margin_pct, rejection)}"""
 
-Reply with only JSON, no Markdown fence and no other text:
-{{"sub_tickets": [{{"title": "...", "delivers": "..."}}]}}"""
+
 
 
 def build_handoff_prompt(ticket, wc, pause):
@@ -981,7 +1133,7 @@ Ticket {ticket.identifier}: {ticket.title}
 
 {clip(ticket.description, 20000)}
 
-The Pause comment (why the previous process stopped):
+{unit_block(ticket.unit, int(ticket.entry.get("max_changed_lines") or DEFAULT_MAX_LINES))}The Pause comment (why the previous process stopped):
 {clip(pause.get("comment", ""), 4000)}
 
 The branch {wc.branch} is checked out with the work so far. Do not start over.
@@ -1159,6 +1311,24 @@ class GitHub:
         url = out.strip().splitlines()[-1] if code == 0 and out.strip() else ""
         return PrResult(url=url) if url.startswith("http") else PrResult()
 
+    def open_nightly_prs(self, entry, cwd=None):
+        """How many Nightly PRs are open in a repo; None when gh cannot tell."""
+        repo = str(entry.get("github") or "").strip()
+        if not repo:
+            return None
+        code, out = run(["gh", "pr", "list", "--repo", repo, "--state", "open",
+                         "--json", "headRefName"], cwd, timeout=60)
+        if code != 0:
+            return None
+        try:
+            rows = json.loads(out or "[]")
+        except ValueError:
+            return None
+        if not isinstance(rows, list):
+            return None
+        return sum(1 for row in rows
+                   if str((row or {}).get("headRefName", "")).startswith("nightly/"))
+
     def wait_checks(self, wc, url):
         code, out = run(["gh", "pr", "checks", url, "--watch", "--fail-fast"],
                         wc.path, timeout=self.ci_timeout)
@@ -1255,65 +1425,133 @@ class Tracker:
                 self.linear.update_issue(issue["id"], state_id=done_id)
         return self.comment(issue, body)
 
-    def split(self, parent_issue, specs):
-        """Create Sub-tickets under a parent with its project, priority and ready label."""
+    def record_plan(self, parent_issue, units, note):
+        """Post the plan before any Sub-ticket exists, so a failed write can be repaired."""
+        listing = "\n".join(
+            f"- unit {number}: {unit['title']} (est {unit.get('est_lines', 0)} lines)"
+            + (" after " + ", ".join(f"unit {d + 1}" for d in unit.get("depends_on") or [])
+               if unit.get("depends_on") else "")
+            for number, unit in enumerate(units, 1))
+        record = {"units": units}
+        body = (f"{SPLIT_MARKER}\n{PLAN_MARKER}\nNightly {note} as {len(units)} "
+                f"Sub-tickets:\n{listing}\n\nIt closes when every Sub-ticket is Done.\n\n"
+                + tagged_line(PLAN_UNITS_TAG, record))
+        return self.comment(parent_issue, body)
+
+    def _unit_inputs(self, parent_issue, units, index):
         labels, _states = self.meta()
+        unit = units[index]
+        description = [f"What it delivers: {unit['delivers']}",
+                       "Files: " + ", ".join(unit["files"]),
+                       f"Test target: {unit['test_target'] or '(docs only)'}",
+                       f"Estimated lines: {unit['est_lines']}"]
+        if unit["depends_on"]:
+            description.append("Waits for: " + ", ".join(
+                f"unit {d + 1} ({units[d]['title']})" for d in unit["depends_on"]))
+        description.append(f"Parent: {parent_issue.get('identifier', '')}")
+        description.append(tagged_line(UNIT_TAG, dict(unit, index=index)))
+        inputs = {"teamId": self._team_id, "title": unit["title"],
+                  "description": "\n\n".join(description),
+                  "parentId": parent_issue["id"],
+                  "priority": parent_issue.get("priority") or 0}
         project = parent_issue.get("project") or {}
-        ready_id = labels.get(self.ready)
-        repo_ids = [node.get("id") for node in
-                    ((parent_issue.get("labels") or {}).get("nodes") or [])
-                    if (node.get("name") or "").startswith(REPO_LABEL) and node.get("id")]
-        label_ids = ([ready_id] if ready_id else []) + repo_ids
+        if project.get("id"):
+            inputs["projectId"] = project["id"]
+        # The unit must route like its parent: keep the ready label and every
+        # repo: label, which win over the Linear project in the Registry.
+        label_ids = [labels[self.ready]] if labels.get(self.ready) else []
+        label_ids += [node["id"] for node in
+                      ((parent_issue.get("labels") or {}).get("nodes") or [])
+                      if str(node.get("name") or "").startswith(REPO_LABEL)
+                      and node.get("id")]
+        if label_ids:
+            inputs["labelIds"] = list(dict.fromkeys(label_ids))
+        return inputs
+
+    def reconcile_split(self, parent_issue, bodies=None, create=True, log_fn=None):
+        """Bring a split parent in line with its recorded plan (ADR 0014).
+
+        Creates the planned Sub-tickets that are missing, adds the missing blocking
+        edges, then closes the parent once every planned Sub-ticket is Done.
+        Idempotent: safe to call on every Queue pass. Return the new identifiers.
+        """
+        if self.dry_run or not parent_issue.get("id"):
+            return []
+        if ((parent_issue.get("state") or {}).get("type") or "") in DONE_STATES:
+            return []
+        if bodies is None:
+            bodies = self.linear.comments(parent_issue["id"])
+        units = plan_units_from(bodies)
+        children = self.linear.sub_issues(parent_issue["id"])
         created = []
-        for spec in specs:
-            title = str(spec.get("title") or "").strip()[:200]
-            delivers = str(spec.get("delivers") or "").strip()
-            if not title:
-                raise SetupError("a Sub-ticket has no title")
-            inputs = {
-                "teamId": self._team_id,
-                "title": title,
-                "description": f"What it delivers: {delivers}\n\nParent: {parent_issue.get('identifier', '')}",
-                "parentId": parent_issue["id"],
-                "priority": parent_issue.get("priority") or 0,
-            }
-            if project.get("id"):
-                inputs["projectId"] = project["id"]
-            if label_ids:
-                inputs["labelIds"] = label_ids
-            created.append(self.linear.create_issue(inputs))
+        if units and create and parent_issue.get("identifier"):
+            self.meta()
+            by_index = {}
+            for child in children:
+                # A Sub-ticket is matched to its unit by its nightly:unit line only.
+                record = read_tagged(UNIT_TAG, child.get("description") or "")
+                if isinstance(record, dict):
+                    by_index.setdefault(record.get("index"), child)
+            for index in range(len(units)):
+                if index in by_index:
+                    continue
+                made = self.linear.create_issue(
+                    self._unit_inputs(parent_issue, units, index))
+                by_index[index] = {"id": made["id"], "identifier": made["identifier"],
+                                   "inverseRelations": {"nodes": []}}
+                created.append(made["identifier"])
+            for index, unit in enumerate(units):
+                blocked = by_index[index]
+                have = {(node.get("issue") or {}).get("identifier")
+                        for node in ((blocked.get("inverseRelations") or {}).get("nodes")
+                                     or []) if node.get("type") == "blocks"}
+                for blocker_index in unit.get("depends_on") or []:
+                    blocker = by_index.get(blocker_index)
+                    if blocker is None or blocker["identifier"] in have:
+                        continue
+                    self.linear.create_relation(blocker["id"], blocked["id"])
+                    have.add(blocker["identifier"])
+            if created:
+                if log_fn:
+                    log_fn(f"{parent_issue.get('identifier')}: created Sub-tickets "
+                           f"{', '.join(created)} from the recorded plan")
+                children = self.linear.sub_issues(parent_issue["id"])
+        self.close_parent(parent_issue, children, planned=len(units) if units else None)
         return created
 
-    def close_parent(self, parent_issue):
-        """Move a parent to Done once every Sub-ticket is Shipped (or already Done)."""
+    def close_parent(self, parent_issue, children=None, planned=None):
+        """Move a parent to Done once every Sub-ticket is Done (ADR 0014).
+
+        A green PR is not enough: the parent closes only when the work is merged.
+        A canceled Sub-ticket counts as closed: Alex decided it.
+        """
         if self.dry_run or not parent_issue.get("id"):
             return False
         if ((parent_issue.get("state") or {}).get("type") or "") in DONE_STATES:
             return False
-        children = self.linear.sub_issues(parent_issue["id"])
+        if children is None:
+            children = self.linear.sub_issues(parent_issue["id"])
         if not children:
             return False
+        if planned is not None and len(children) < planned:
+            return False
         for child in children:
-            done = ((child.get("state") or {}).get("type") or "") in DONE_STATES
-            bodies = [node.get("body") or "" for node in
-                      ((child.get("comments") or {}).get("nodes") or [])]
-            if not (done or any(SHIPPED_MARKER in body for body in bodies)):
+            if ((child.get("state") or {}).get("type") or "") not in DONE_STATES:
                 return False
         _labels, states = self.meta()
         done_id = states.get(self.done)
         if done_id:
             self.linear.update_issue(parent_issue["id"], state_id=done_id)
         names = ", ".join(child.get("identifier", "?") for child in children)
-        body = (f"{PARENT_CLOSED_MARKER}\nAll Sub-tickets shipped: {names}. "
+        body = (f"{PARENT_CLOSED_MARKER}\nAll Sub-tickets are Done: {names}. "
                 "Nightly closed this Ticket.")
         self.comment_once(parent_issue, PARENT_CLOSED_MARKER, body)
         return True
 
     def close_parent_if_done(self, child_issue):
         parent = child_issue.get("parent") or {}
-        if not parent.get("id"):
-            return False
-        return self.close_parent({"id": parent["id"]})
+        if parent.get("id"):
+            self.reconcile_split({"id": parent["id"]}, create=False)
 
     def project_update(self, project_id, body):
         if self.dry_run:
@@ -1373,29 +1611,8 @@ class Outcome:
     created: list = field(default_factory=list)
     repo: str = ""
     rollback: bool = False
-
-
-def parse_split(output):
-    """The Sub-ticket list from a split reply; [] when it is not usable JSON."""
-    text = output or ""
-    start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end <= start:
-        return []
-    try:
-        data = json.loads(text[start:end + 1])
-    except ValueError:
-        return []
-    items = data.get("sub_tickets") or data.get("subTickets") or []
-    if not isinstance(items, list):
-        return []
-    specs = []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        specs.append({"title": str(item.get("title") or "").strip(),
-                      "delivers": str(item.get("delivers")
-                                      or item.get("description") or "").strip()})
-    return [spec for spec in specs if spec["title"]]
+    est_lines: int = 0          # plan estimate for this unit
+    counted_lines: int = 0      # what the branch really changed
 
 
 def pause_body(ticket, branch, stopped, resets_text, reason):
@@ -1420,7 +1637,7 @@ class Attempt:
 
     def __init__(self, config, engine, gates, github, work_root, tracker=None,
                  guides_dir=None, settings_path=None, dry_run=False, clock=datetime.now,
-                 quota=None, end_at=None, sleep_fn=None, log_fn=None):
+                 quota=None, end_at=None, sleep_fn=None, log_fn=None, planlib=None):
         self.config = config
         self.engine = engine
         self.gates = gates
@@ -1438,6 +1655,7 @@ class Attempt:
         self.split_cfg = config.get("splitting") or {}
         self.guides_dir = guides_dir or guides_dir_for(config)
         self.settings_path = settings_path or claude_settings_path_for(config)
+        self.planlib = planlib or load_planlib(config)
 
     def outcome(self, ticket, kind, reason="", pr_url="", branch="",
                 pause_kind="", created=None, rollback=False):
@@ -1452,16 +1670,17 @@ class Attempt:
     def _night_over(self):
         return self.end_at is not None and self.clock() >= self.end_at
 
-    def _call_engine(self, prompt, wc, system_extra):
+    def _call_engine(self, prompt, wc, system_extra, plan=False):
         """Run the engine; when the cut-off is the Night end, say so, not time cap."""
         limit, night_limited = None, False
+        cap = self.engine.plan_timeout if plan else self.engine.timeout
         if self.end_at is not None:
             seconds_left = (self.end_at - self.clock()).total_seconds()
-            if seconds_left < self.engine.timeout:
+            if seconds_left < cap:
                 night_limited = True
                 limit = max(1, int(seconds_left))
         result = self.engine.run(prompt, str(wc.path), system_extra,
-                                 str(self.settings_path), timeout=limit)
+                                 str(self.settings_path), timeout=limit, plan=plan)
         if result.status == "timed-out" and night_limited:
             result.status = "night-end"
         return result
@@ -1650,10 +1869,7 @@ class Attempt:
                                  note=f"The PR is green but not merged: {why}.")
         except Exception as e:
             self.log(f"{ticket.identifier}: could not write the green-PR comment: {e}")
-        try:
-            self.tracker.close_parent_if_done(ticket.issue)
-        except Exception as e:
-            self.log(f"{ticket.identifier}: could not close the parent: {e}")
+        # No parent close here: a green PR is not merged work (ADR 0014).
 
     def _ship(self, ticket, wc, pr, gate, system_extra):
         """Take a green PR to prod: rebase, recheck, merge, deploy, Smoke, Done."""
@@ -1785,44 +2001,25 @@ class Attempt:
                             rollback=True)
 
     def _split(self, ticket, wc, reason, system_extra):
-        """Ask the model for a split and create the Sub-tickets under the parent."""
+        """Fallback split after the work did not fit: same units, same validation."""
         if ticket.parent:
             return self.stop(ticket, wc,
                              "a Sub-ticket is too big but cannot be split again")
-        max_subs = int(self.split_cfg.get("max_subtickets", 5))
         log(f"{ticket.identifier}: splitting - {reason}")
-        result = self._call_engine(
-            build_split_prompt(ticket, max_subs, reason), wc, system_extra)
-        if result.status != "finished":
-            return self._failure(ticket, wc, result, "the split")
-        specs = parse_split(result.output)
-        if not specs:
-            return self.stop(ticket, wc, "the split returned no usable Sub-tickets")
-        if len(specs) > max_subs:
-            return self.stop(
-                ticket, wc,
-                f"the split asked for {len(specs)} Sub-tickets (limit {max_subs})")
-        if self.dry_run:
-            return self.outcome(ticket, "dry-run",
-                                f"would split into {len(specs)} Sub-tickets",
-                                branch=wc.branch)
-        created = []
-        if self.tracker is not None:
-            try:
-                created = self.tracker.split(ticket.issue, specs)
-                listing = "\n".join(f"- {ident}: {spec['title']}"
-                                    for ident, spec in zip(created, specs))
-                self.tracker.comment(
-                    ticket.issue,
-                    f"{SPLIT_MARKER}\nNightly split this Ticket into Sub-tickets:\n"
-                    f"{listing}\n\nIt closes when they are all Shipped.")
-            except Exception as e:
-                log(f"{ticket.identifier}: the split write failed: {e}")
-                return self.outcome(ticket, "error",
-                                    f"the split write failed after "
-                                    f"{len(created)} Sub-tickets: {e}")
-        log(f"{ticket.identifier}: split into {', '.join(created) or 'Sub-tickets'}")
-        return self.outcome(ticket, "split", reason, branch=wc.branch, created=created)
+        max_units, limit, margin_pct = self._unit_settings(ticket)
+        units, finished = self._ask_units(
+            ticket, wc, system_extra, "the split", plan=False,
+            build=lambda rejection: build_split_prompt(
+                ticket, max_units, reason, limit, rejection, margin_pct))
+        if finished is not None:
+            return finished
+        if len(units) < 2:
+            return self.stop(ticket, wc, "the split returned one unit, but the work "
+                                         "did not fit one PR")
+        self._log_plan(ticket, units)
+        return self._plan_split(ticket, wc, units,
+                                note=f"split this Ticket after the work did not fit "
+                                     f"({clip(reason, 200)})")
 
     def _after_engine(self, ticket, wc, result, system_extra):
         if result.status != "finished":
@@ -1871,6 +2068,122 @@ class Attempt:
             return failed
         return self._ship(ticket, wc, pr, gate, system_extra)
 
+    # ----- plan before work (ADR 0011 amendment) -----
+
+    def _unit_limit(self, ticket):
+        return int(ticket.entry.get("max_changed_lines")
+                   or self.gate_cfg.get("max_changed_lines", DEFAULT_MAX_LINES))
+
+    def _unit_settings(self, ticket):
+        """(max units, PR limit, margin %) - one source for the prompt and the validator."""
+        max_units = int(self.split_cfg.get("max_subtickets", self.planlib.MAX_UNITS))
+        margin_pct = float(self.split_cfg.get("unit_margin_pct", self.planlib.MARGIN * 100))
+        return max_units, self._unit_limit(ticket), margin_pct
+
+    def _log_plan(self, ticket, units):
+        total = sum(int(unit.get("est_lines") or 0) for unit in units)
+        self.log(f"{ticket.identifier}: plan has {len(units)} unit(s), "
+                 f"est {total} lines")
+        for number, unit in enumerate(units, 1):
+            files = ", ".join(unit.get("files") or []) or "?"
+            deps = unit.get("depends_on") or []
+            after = (" after " + ", ".join(f"unit {index + 1}" for index in deps)
+                     if deps else "")
+            self.log(f"  unit {number}: {unit.get('title', '')} - "
+                     f"est {unit.get('est_lines', 0)} lines, files {files}{after}")
+
+    def _discard_plan_changes(self, wc):
+        """The plan is read-only; throw away anything it left in the work copy."""
+        git(["reset", "--hard", "origin/main"], wc.path, timeout=120)
+        git(["clean", "-fdx"], wc.path, timeout=120)
+
+    def _ask_units(self, ticket, wc, system_extra, what, build, plan):
+        """Ask for units, validate them in planlib, re-ask once: (units, outcome)."""
+        max_units, limit, margin_pct = self._unit_settings(ticket)
+        rejection = ""
+        for number in (1, 2):
+            result = self._call_engine(build(rejection), wc, system_extra, plan=plan)
+            if plan:
+                self._discard_plan_changes(wc)
+            if result.status != "finished":
+                return None, self._failure(ticket, wc, result, what)
+            units, problems = self.planlib.parse_and_validate(
+                result.output, limit, max_units=max_units, margin=margin_pct / 100,
+                is_test_path=is_test_file, is_docs_path=is_docs)
+            if not problems:
+                return units, None
+            rejection = "; ".join(problems)
+            self.log(f"{ticket.identifier}: {what} {number} rejected: "
+                     f"{clip(rejection, 800)}")
+            if any("JSON" in problem for problem in problems):
+                self.log(f"{ticket.identifier}: {what} reply was: "
+                         f"{clip_tail(result.output, 1500)}")
+        reason = f"{what} was rejected twice: " + clip(rejection, 800)
+        if self.dry_run:
+            return None, self.outcome(ticket, "dry-run", reason, branch=wc.branch)
+        return None, self.stop(ticket, wc, reason)
+
+    def _plan(self, ticket, wc, system_extra, rules):
+        """One read-only plan call, one re-plan, then (units, finished outcome)."""
+        max_units, limit, margin_pct = self._unit_settings(ticket)
+        units, finished = self._ask_units(
+            ticket, wc, system_extra, "the plan", plan=True,
+            build=lambda rejection: build_plan_prompt(
+                ticket, max_units, limit, rules, rejection, margin_pct))
+        if finished is not None:
+            return None, finished
+        self._log_plan(ticket, units)
+        if len(units) == 1:
+            return units, None
+        return None, self._plan_split(ticket, wc, units, note="planned this Ticket")
+
+    def _plan_split(self, ticket, wc, units, note):
+        """Record the plan on the parent, then create its Sub-tickets (ADR 0014).
+
+        The plan comment comes first, so a Linear failure halfway is repaired by
+        the next Queue pass instead of losing units. A Sub-ticket is never split.
+        """
+        if ticket.parent:
+            reason = (f"a Sub-ticket cannot be split again, but the plan has "
+                      f"{len(units)} units")
+            if self.dry_run:
+                return self.outcome(ticket, "dry-run", reason, branch=wc.branch)
+            return self.stop(ticket, wc, reason)
+        listing = "\n".join(
+            f"- unit {number}: {unit['title']} (est {unit['est_lines']} lines)"
+            for number, unit in enumerate(units, 1))
+        if self.dry_run:
+            return self.outcome(
+                ticket, "dry-run",
+                f"would create {len(units)} Sub-tickets from the plan:\n{listing}",
+                branch=wc.branch)
+        created = []
+        if self.tracker is not None:
+            try:
+                self.tracker.record_plan(ticket.issue, units, note)
+            except Exception as e:
+                log(f"{ticket.identifier}: could not record the plan: {e}")
+                return self.outcome(ticket, "error", f"could not record the plan: {e}")
+            try:
+                created = self.tracker.reconcile_split(ticket.issue, log_fn=self.log)
+            except Exception as e:
+                log(f"{ticket.identifier}: Sub-ticket creation failed: {e}")
+                return self.outcome(
+                    ticket, "error",
+                    f"Sub-ticket creation failed ({e}); the recorded plan lets the "
+                    "next Queue pass create the rest")
+        log(f"{ticket.identifier}: planned into {', '.join(created) or 'Sub-tickets'}")
+        return self.outcome(ticket, "split", f"the plan has {len(units)} units",
+                            branch=wc.branch, created=created)
+
+    def _finish(self, outcome, wc, ticket):
+        """Attach the per-unit numbers used by the Night log and report."""
+        outcome.est_lines = int((ticket.unit or {}).get("est_lines") or 0)
+        if wc is not None:
+            code, out = git(["diff", "--numstat", "origin/main...HEAD"], wc.path)
+            outcome.counted_lines = counted_lines(out) if code == 0 else 0
+        return outcome
+
     def run(self, ticket):
         pause = ticket.pause
         resumed = False
@@ -1889,26 +2202,36 @@ class Attempt:
             # A transient fetch/worktree problem is not the Ticket's fault: leave it
             # ready for the next Night instead of writing ready-for-human.
             log(f"{ticket.identifier}: could not prepare the work copy: {e}")
-            return self.outcome(ticket, "error",
-                                f"could not prepare the work copy: {e}")
+            return self._finish(
+                self.outcome(ticket, "error", f"could not prepare the work copy: {e}"),
+                None, ticket)
         log(f"work copy: {wc.path} (branch {wc.branch}"
             + (", resumed from the Handoff)" if resumed else ")"))
         protected = ticket.entry.get("protected") or DEFAULT_PROTECTED
         write_claude_settings(self.settings_path, protected)
+        rules = repo_rules(str(wc.path))
+        system_extra = shared_system_prompt(self.guides_dir, str(wc.path))
+        if not resumed and not ticket.parent:
+            # A Sub-ticket is already one planned unit; planning it again could only
+            # try to nest a second level, which ADR 0011 forbids.
+            units, finished = self._plan(ticket, wc, system_extra, rules)
+            if finished is not None:
+                return self._finish(finished, wc, ticket)
+            ticket.unit = units[0]
         setup = ticket.entry.get("setup")
         if isinstance(setup, str) and setup.strip():
             code, out = run([SHELL, "-lc", setup], wc.path, timeout=900,
                             extra_env=checks_env(wc.path))
             if code != 0:
                 log(f"{ticket.identifier}: repository setup failed\n{clip(out, 2000)}")
-                return self.stop(ticket, wc, "repository setup failed")
+                return self._finish(self.stop(ticket, wc, "repository setup failed"),
+                                    wc, ticket)
         prompt = build_handoff_prompt(ticket, wc, pause) if resumed else build_prompt(ticket)
-        rules = repo_rules(str(wc.path))
         if rules:
             prompt += f"\n\nRepo rules - follow them:\n{rules}"
-        system_extra = shared_system_prompt(self.guides_dir, str(wc.path))
         result = self._call_engine(prompt, wc, system_extra)
-        return self._after_engine(ticket, wc, result, system_extra)
+        return self._finish(self._after_engine(ticket, wc, result, system_extra),
+                            wc, ticket)
 
 
 # ---------- Night supervisor ----------
@@ -1956,8 +2279,29 @@ class Night:
         self.end_reason = ""
         self.guides_dir = guides_dir_for(config)
         self.settings_path = claude_settings_path_for(config)
+        self.planlib = load_planlib(config)
+        self.open_prs = {}            # repo -> last known open Nightly PRs
+        self.night_prs = {}           # repo -> PRs opened this Night (fallback)
+        self.pr_cap = int((config.get("gates") or {}).get(
+            "max_open_prs", DEFAULT_MAX_OPEN_PRS))
         report_cfg = config.get("report") or {}
         self.project_id = report_cfg.get("project_id", "")
+
+    def _open_prs(self, ticket):
+        """Unmerged Nightly PRs in the repo, cached for the Night."""
+        if ticket.repo in self.open_prs:
+            return self.open_prs[ticket.repo]
+        count = self.github.open_nightly_prs(
+            ticket.entry, Path(str(ticket.entry.get("path") or "")).expanduser())
+        if count is None:
+            count = self.night_prs.get(ticket.repo, 0)
+        self.open_prs[ticket.repo] = count
+        return count
+
+    def _note_new_pr(self, repo):
+        self.night_prs[repo] = self.night_prs.get(repo, 0) + 1
+        if repo in self.open_prs:
+            self.open_prs[repo] += 1
 
     def wait_for_quota(self, end_at):
         """Sleep until the session resets; retry every config minutes when unknown."""
@@ -2137,9 +2481,10 @@ class Night:
                         self.log(f"could not write the missing-repo comment: {e}")
                 if issue.get("_split_parent") and self.tracker is not None:
                     try:
-                        self.tracker.close_parent(issue)
+                        self.tracker.reconcile_split(
+                            issue, bodies=issue.get("_comments"), log_fn=self.log)
                     except Exception as e:
-                        self.log(f"could not close split parent {ident}: {e}")
+                        self.log(f"could not reconcile split parent {ident}: {e}")
             ranked = [t for t in ranked if t.identifier not in self.attempted]
             for ticket in ranked:
                 if ticket.repo not in self.rolled_back:
@@ -2151,13 +2496,37 @@ class Night:
                 self.log(f"skip {ticket.identifier}: repo {ticket.repo} "
                          "rolled back earlier this Night")
             ranked = [t for t in ranked if t.repo not in self.rolled_back]
+            capped, keep = [], []
+            for candidate in ranked:
+                # The cap protects Sub-tickets (units); a standalone Ticket keeps
+                # working as before. Units wait, they are not Stopped. A dry run
+                # reads the same count, so it shows what a real Night would do.
+                if candidate.parent and self._open_prs(candidate) >= self.pr_cap:
+                    capped.append(candidate)
+                else:
+                    keep.append(candidate)
+            ranked = keep
+            for candidate in capped:
+                reason = (f"repo {candidate.repo} already has {self.pr_cap} "
+                          "unmerged Nightly PRs; the unit waits at the cap")
+                self.skipped[candidate.identifier] = {
+                    "reason": reason, "url": candidate.issue.get("url", ""),
+                    "title": candidate.title}
+                self.log(f"skip {candidate.identifier}: {reason}")
             if not ranked:
                 self.log("no ready Ticket left")
-                self.end_reason = ("no ready Ticket left"
-                                   if (self.outcomes or skipped)
-                                   else "the queue was empty")
+                if capped:
+                    self.end_reason = (f"the open-PR cap ({self.pr_cap} unmerged "
+                                       "Nightly PRs per repo)")
+                else:
+                    self.end_reason = ("no ready Ticket left"
+                                       if (self.outcomes or skipped)
+                                       else "the queue was empty")
                 break
             ticket = ranked[0]
+            unit = read_tagged(UNIT_TAG, ticket.description)
+            if isinstance(unit, dict):
+                ticket.unit = unit     # the planned unit lives in Linear (ADR 0002)
             self.attempted.add(ticket.identifier)
             resumed_note = ", resumed from a Pause" if ticket.paused else ""
             self.log(f"Attempt {len(self.outcomes) + 1}: {ticket.identifier} "
@@ -2168,9 +2537,15 @@ class Night:
                               settings_path=self.settings_path,
                               dry_run=self.dry_run, clock=self.clock,
                               quota=self.quota, end_at=end_at,
-                              sleep_fn=self.sleep, log_fn=self.log)
+                              sleep_fn=self.sleep, log_fn=self.log,
+                              planlib=self.planlib)
             outcome = attempt.run(ticket)
             self.outcomes.append(outcome)
+            if outcome.pr_url and outcome.kind != "shipped" and not outcome.rollback:
+                self._note_new_pr(outcome.repo)
+            if outcome.est_lines:
+                self.log(f"unit {outcome.ticket}: est {outcome.est_lines or '?'}, "
+                         f"counted {outcome.counted_lines}, {outcome.kind}")
             if outcome.kind in ("green-pr", "shipped"):
                 stopped_in_row = 0
                 label = "green PR" if outcome.kind == "green-pr" else "shipped"

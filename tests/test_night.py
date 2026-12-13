@@ -76,6 +76,7 @@ class FakeLinear:
         self.comment_bodies = {}
         self.writes = []
         self.created = []
+        self.relations = []
         self.project_updates = []
         self.fail_comment_marker = None
         self.failed_comments = []
@@ -105,6 +106,10 @@ class FakeLinear:
         children = [issue for issue in self.tickets
                     if (issue.get("parent") or {}).get("id") == parent_id]
         return [{"id": issue["id"], "identifier": issue["identifier"],
+                 "title": issue.get("title", ""),
+                 "description": issue.get("description", ""),
+                 "inverseRelations": copy.deepcopy(issue.get("inverseRelations")
+                                                   or {"nodes": []}),
                  "state": copy.deepcopy(issue["state"]),
                  "comments": {"nodes": [
                      {"body": body}
@@ -135,7 +140,19 @@ class FakeLinear:
                 {"identifier": ident, "state": {"type": "backlog"}})
         self.created.append(ident)
         self.writes.append(("create", ident, inputs))
-        return ident
+        return {"id": ident, "identifier": ident}
+
+    def create_relation(self, blocker_id, blocked_id):
+        self.relations.append((blocker_id, blocked_id))
+        blocker = next(issue for issue in self.tickets
+                       if blocker_id in (issue["id"], issue["identifier"]))
+        blocked = next(issue for issue in self.tickets
+                       if blocked_id in (issue["id"], issue["identifier"]))
+        blocked["inverseRelations"]["nodes"].append({
+            "type": "blocks",
+            "issue": {"identifier": blocker["identifier"],
+                      "state": copy.deepcopy(blocker["state"])}})
+        self.writes.append(("relation", blocker_id, blocked_id))
 
     def project_update(self, project_id, body):
         self.project_updates.append((project_id, body))
@@ -156,6 +173,12 @@ class FakeLinear:
                 issue["labels"] = {"nodes": [
                     {"id": value, "name": name}
                     for name, value in self._labels.items() if value in label_ids]}
+            if state_name:
+                for other in self.tickets:
+                    for relation in (other.get("inverseRelations") or {}).get("nodes") or []:
+                        related = relation.get("issue") or {}
+                        if related.get("identifier") == issue["identifier"]:
+                            related["state"] = copy.deepcopy(issue["state"])
 
 
 class AdvancingClock:
@@ -233,7 +256,7 @@ class FakeQuota:
 
 
 ENGINE = """#!/usr/bin/env python3
-import os, re, subprocess, sys, time
+import json, os, re, subprocess, sys, time
 argv = sys.argv[1:]
 prompt = argv[-1]
 match = re.search(r"LAG-\\d+", prompt)
@@ -248,11 +271,42 @@ def write(path, text):
         os.makedirs(folder, exist_ok=True)
     with open(path, "w") as fh:
         fh.write(text)
+if "NIGHTLY_PLAN" in prompt:
+    note("plan %s" % ident)
+    if "--max-turns" in argv:
+        note("plan-turns " + argv[argv.index("--max-turns") + 1])
+    if "--disallowedTools" in argv:
+        note("plan-disallowed " + argv[argv.index("--disallowedTools") + 1])
+    if os.environ.get("FAKE_PLAN_WRITES"):
+        write("stray_from_plan.py", "x = 1\\n")
+    found = re.search(r"(\\d+)-line PR limit", prompt)
+    limit = int(found.group(1)) if found else 300
+    est = max(1, int(limit * 0.5))
+    seq = os.environ.get("FAKE_PLAN_SEQ")
+    if seq:
+        items = json.loads(seq)
+        counter = log + ".plan"
+        n = int(open(counter).read()) if os.path.exists(counter) else 0
+        with open(counter, "w") as fh:
+            fh.write(str(n + 1))
+        print(items[min(n, len(items) - 1)])
+    elif os.environ.get("FAKE_PLAN_JSON"):
+        print(os.environ["FAKE_PLAN_JSON"])
+    else:
+        print(json.dumps({"units": [{
+            "title": ident + " slice", "delivers": "the change",
+            "files": ["app.py", "tests/test_impl.py"], "est_lines": est,
+            "depends_on": [], "test_target": "tests/test_impl.py"}]}))
+    sys.exit(0)
 if "Split Ticket" in prompt and "Reply with only JSON" in prompt:
     note("split %s" % ident)
-    print(os.environ.get("FAKE_SPLIT_JSON") or
-          '{"sub_tickets": [{"title": "First slice", "delivers": "the first thing"},'
-          ' {"title": "Second slice", "delivers": "the second thing"}]}')
+    found = re.search(r"(\\d+)-line PR limit", prompt)
+    est = max(1, int(int(found.group(1)) * 0.5)) if found else 100
+    print(os.environ.get("FAKE_SPLIT_JSON") or json.dumps({"units": [
+        {"title": "First slice", "delivers": "the first thing", "files": ["first.py"],
+         "est_lines": est, "depends_on": [], "test_target": "tests/test_first.py"},
+        {"title": "Second slice", "delivers": "the second thing", "files": ["second.py"],
+         "est_lines": est, "depends_on": [], "test_target": "tests/test_second.py"}]}))
     sys.exit(0)
 note("start %s %s" % (ident, os.getcwd()))
 if "--settings" in argv:
@@ -371,6 +425,11 @@ if args[:2] == ["pr", "view"]:
         print(existing)
         sys.exit(0)
     sys.exit(1)
+if args[:2] == ["pr", "list"]:
+    count = int(os.environ.get("FAKE_GH_OPEN_NIGHTLY", "0"))
+    print(json.dumps([{"headRefName": "nightly/lag-open-%d" % n}
+                      for n in range(count)]))
+    sys.exit(0)
 if args[:2] == ["pr", "checks"]:
     move = os.environ.get("FAKE_GH_MOVE_MAIN")
     flag = log + ".moved"
@@ -436,7 +495,8 @@ class NightCase(unittest.TestCase):
         os.environ["FAKE_QUOTA_OUT"] = str(ROOT / "tests" / "fixtures" / "quota_out.txt")
         for key in ("FAKE_ENGINE_MODE", "FAKE_ENGINE_MODES", "FAKE_GH_CHECKS",
                     "FAKE_SPLIT_JSON", "FAKE_GH_EXISTING", "FAKE_GH_MOVE_MAIN",
-                    "FAKE_GH_CHECKS_SLEEP"):
+                    "FAKE_GH_CHECKS_SLEEP", "FAKE_PLAN_JSON", "FAKE_PLAN_SEQ",
+                    "FAKE_GH_OPEN_NIGHTLY", "FAKE_PLAN_WRITES"):
             os.environ.pop(key, None)
         self.addCleanup(self.restore_env)
         self.logs = []
@@ -446,7 +506,8 @@ class NightCase(unittest.TestCase):
         for key in ("FAKE_ENGINE_LOG", "FAKE_ENGINE_SETTINGS_LOG", "FAKE_GH_LOG",
                     "FAKE_ENGINE_MODE", "FAKE_ENGINE_MODES", "FAKE_GH_CHECKS",
                     "FAKE_QUOTA_OUT", "FAKE_SPLIT_JSON", "FAKE_GH_EXISTING",
-                    "FAKE_GH_MOVE_MAIN", "FAKE_GH_CHECKS_SLEEP",
+                    "FAKE_GH_MOVE_MAIN", "FAKE_GH_CHECKS_SLEEP", "FAKE_PLAN_JSON",
+                    "FAKE_PLAN_SEQ", "FAKE_GH_OPEN_NIGHTLY", "FAKE_PLAN_WRITES",
                     "FAKE_ORIGIN"):
             os.environ.pop(key, None)
 
@@ -1318,14 +1379,16 @@ class SplitTest(NightCase):
         self.assertTrue(heads[0].startswith("nightly/lag-100-"))
         self.assertTrue(heads[1].startswith("nightly/lag-101-"))
         listing = [body for body in self.comments_on("LAG-1")
-                   if "split this Ticket into Sub-tickets" in body]
+                   if "split this Ticket after the work did not fit" in body]
         self.assertEqual(len(listing), 1)
-        self.assertIn("LAG-100", listing[0])
-        self.assertIn("LAG-101", listing[0])
+        self.assertIn("First slice", listing[0])
+        self.assertIn("Second slice", listing[0])
+        self.assertIn(nightly.PLAN_UNITS_TAG, listing[0])
 
+        # Green PRs only (no Smoke test): the parent stays open until they merge.
         done = [write for write in self.linear.writes
                 if write[0] == "update" and write[1] == "LAG-1" and write[2] == "st-done"]
-        self.assertEqual(len(done), 1)
+        self.assertEqual(done, [])
         report = self.project_updates()[0][1]
         self.assertIn("**Split (1)**", report)
         self.assertIn("**Shipped (2)**", report)
@@ -1342,14 +1405,17 @@ class SplitTest(NightCase):
 
     def test_a_split_asking_for_more_than_the_limit_is_refused(self):
         os.environ["FAKE_ENGINE_MODE"] = "split"
-        os.environ["FAKE_SPLIT_JSON"] = json.dumps({"sub_tickets": [
-            {"title": f"Slice {n}", "delivers": "a thing"} for n in range(6)]})
+        os.environ["FAKE_SPLIT_JSON"] = json.dumps({"units": [
+            {"title": f"Slice {n}", "delivers": "a thing", "files": [f"f{n}.py"],
+             "est_lines": 10, "depends_on": [], "test_target": f"tests/test_{n}.py"}
+            for n in range(6)]})
         night = self.make_night([ticket("LAG-1")],
                                 AdvancingClock(datetime(2026, 12, 13, 0, 1)))
         self.assertEqual(night.run(), 0)
 
         self.assertEqual(self.linear.created, [])
-        self.assertTrue(any("asked for 6 Sub-tickets (limit 5)" in body
+        self.assertTrue(any("the split was rejected twice" in body
+                            and "6 units (limit 5)" in body
                             for body in self.comments_on("LAG-1")))
         updates = [write for write in self.linear.writes if write[0] == "update"]
         self.assertEqual(updates[0][2], "st-todo")
@@ -1358,13 +1424,15 @@ class SplitTest(NightCase):
     def test_the_maximum_number_of_sub_tickets_is_config(self):
         self.write_config(max_subs=2)
         os.environ["FAKE_ENGINE_MODE"] = "split"
-        os.environ["FAKE_SPLIT_JSON"] = json.dumps({"sub_tickets": [
-            {"title": f"Slice {n}", "delivers": "a thing"} for n in range(3)]})
+        os.environ["FAKE_SPLIT_JSON"] = json.dumps({"units": [
+            {"title": f"Slice {n}", "delivers": "a thing", "files": [f"f{n}.py"],
+             "est_lines": 10, "depends_on": [], "test_target": f"tests/test_{n}.py"}
+            for n in range(3)]})
         night = self.make_night([ticket("LAG-1")],
                                 AdvancingClock(datetime(2026, 12, 13, 0, 1)))
         self.assertEqual(night.run(), 0)
         self.assertEqual(self.linear.created, [])
-        self.assertTrue(any("asked for 3 Sub-tickets (limit 2)" in body
+        self.assertTrue(any("3 units (limit 2)" in body
                             for body in self.comments_on("LAG-1")))
 
     def test_a_sub_ticket_is_never_split_again(self):
@@ -1408,6 +1476,421 @@ class SplitTest(NightCase):
                                 AdvancingClock(datetime(2026, 12, 13, 0, 1)))
         self.assertEqual(night.run(), 0)
         self.assertEqual(self.linear.created, ["LAG-100", "LAG-101"])
+
+
+class PlanTest(NightCase):
+    """ADR 0011 amendment: a read-only plan before any code, validated by code."""
+
+    def plan(self, *units):
+        return json.dumps({"units": list(units)})
+
+    def unit(self, title, files, est=50, depends=(), test=None):
+        return {"title": title, "delivers": title + " ships", "files": list(files),
+                "est_lines": est, "depends_on": list(depends),
+                "test_target": test or "tests/" + title.lower().replace(" ", "_") + ".py"}
+
+    def test_a_one_unit_plan_runs_as_today_and_logs_the_unit(self):
+        night = self.make_night([ticket("LAG-1")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+        self.assertEqual(self.engine_starts(), ["LAG-1"])
+        self.assertTrue(any(line.startswith("plan LAG-1") for line in self.engine_lines()))
+        self.assertTrue(any(line.startswith("unit LAG-1: est ")
+                            and "counted" in line and "green-pr" in line
+                            for line in self.logs), self.logs)
+
+    def test_a_two_unit_plan_makes_two_independent_sub_tickets_that_ship(self):
+        os.environ["FAKE_PLAN_JSON"] = self.plan(
+            self.unit("Schema", ["app.py"]),
+            self.unit("Logic", ["logic.py"], est=60))
+        night = self.make_night([ticket("LAG-1", "Big one")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+
+        self.assertEqual(self.linear.created, ["LAG-100", "LAG-101"])
+        self.assertEqual(self.linear.relations, [])
+        self.assertEqual(self.engine_starts(), ["LAG-100", "LAG-101"])
+        creates = [write for write in self.linear.writes if write[0] == "create"]
+        self.assertIn("Estimated lines: 50", creates[0][2]["description"])
+        self.assertIn("Test target:", creates[0][2]["description"])
+        parent = [body for body in self.comments_on("LAG-1")
+                  if nightly.SPLIT_MARKER in body]
+        self.assertEqual(len(parent), 1)
+        self.assertIn(nightly.PLAN_MARKER, parent[0])
+        self.assertIn("Schema", parent[0])
+        self.assertTrue(any(line.startswith("unit LAG-100: est 50, counted")
+                            and line.endswith("green-pr") for line in self.logs))
+        report = self.project_updates()[0][1]
+        self.assertIn("**Split (1)**", report)
+        self.assertIn("**Shipped (2)**", report)
+
+    def test_a_sub_ticket_keeps_the_parent_repo_label(self):
+        # A parent routed by its repo: label must not lose it on the way to a unit,
+        # or the unit is unroutable even though the project maps to the repo.
+        os.environ["FAKE_PLAN_JSON"] = self.plan(
+            self.unit("Schema", ["app.py"]),
+            self.unit("Logic", ["logic.py"]))
+        parent = ticket("LAG-1", "Big one",
+                        labels=("ready-for-agent", "repo:demo"))
+        night = self.make_night([parent], AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+
+        creates = [write for write in self.linear.writes if write[0] == "create"]
+        self.assertEqual(creates[0][2]["labelIds"], ["lbl-ready", "lbl-repo"])
+
+    def test_a_dependent_unit_waits_for_its_blocker(self):
+        os.environ["FAKE_PLAN_JSON"] = self.plan(
+            self.unit("Schema", ["app.py"]),
+            self.unit("Logic", ["logic.py"], depends=[1]))
+        night = self.make_night([ticket("LAG-1", "Big one")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+
+        self.assertEqual(self.linear.relations, [("LAG-100", "LAG-101")])
+        self.assertEqual(self.engine_starts(), ["LAG-100"])
+        self.assertTrue(any("blocked by LAG-100" in line for line in self.logs))
+
+    def test_a_dependent_unit_runs_after_the_blocker_is_shipped(self):
+        self.write_registry(auto_merge=True, smoke=["true"], deploy="true")
+        os.environ["FAKE_PLAN_JSON"] = self.plan(
+            self.unit("Schema", ["app.py"]),
+            self.unit("Logic", ["logic.py"], depends=[1]))
+        night = self.make_night([ticket("LAG-1", "Big one")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+
+        self.assertEqual(self.engine_starts(), ["LAG-100", "LAG-101"])
+        done = [write for write in self.linear.writes
+                if write[0] == "update" and write[1] == "LAG-100" and write[2] == "st-done"]
+        self.assertEqual(len(done), 1)
+
+    def test_a_rejected_plan_is_replanned_once(self):
+        os.environ["FAKE_PLAN_SEQ"] = json.dumps([
+            self.plan(*[self.unit(f"Slice {n}", [f"f{n}.py"]) for n in range(6)]),
+            self.plan(self.unit("Only", ["app.py"]))])
+        night = self.make_night([ticket("LAG-1")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+
+        self.assertEqual(self.linear.created, [])
+        self.assertEqual(self.engine_starts(), ["LAG-1"])
+        self.assertEqual(len([line for line in self.engine_lines()
+                              if line.startswith("plan LAG-1")]), 2)
+        self.assertTrue(any("plan 1 rejected" in line for line in self.logs))
+
+    def test_a_second_rejection_stops_the_ticket_with_the_reason(self):
+        cyclic = self.plan(self.unit("A", ["a.py"], depends=[2]),
+                           self.unit("B", ["b.py"], depends=[1]))
+        os.environ["FAKE_PLAN_SEQ"] = json.dumps([cyclic, cyclic])
+        night = self.make_night([ticket("LAG-1")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+
+        self.assertEqual(self.linear.created, [])
+        self.assertEqual(self.engine_starts(), [])
+        self.assertEqual(len([line for line in self.engine_lines()
+                              if line.startswith("plan LAG-1")]), 2)
+        self.assertTrue(any("rejected twice" in body
+                            for body in self.comments_on("LAG-1")))
+        self.assertTrue(any("dependency cycle" in body
+                            for body in self.comments_on("LAG-1")))
+        updates = [write for write in self.linear.writes if write[0] == "update"]
+        self.assertEqual(updates[0][2], "st-todo")
+        self.assertIn("lbl-human", updates[0][3])
+
+    def test_a_unit_over_sixty_percent_of_the_limit_is_rejected(self):
+        os.environ["FAKE_PLAN_SEQ"] = json.dumps([
+            self.plan(self.unit("Too big", ["app.py"], est=200)),
+            self.plan(self.unit("Too big", ["app.py"], est=200))])
+        night = self.make_night([ticket("LAG-1")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+        self.assertTrue(any("estimates 200 lines" in body
+                            for body in self.comments_on("LAG-1")))
+
+    def test_four_units_wait_at_the_three_pr_cap(self):
+        os.environ["FAKE_PLAN_JSON"] = self.plan(
+            *[self.unit(f"Slice {n}", [f"f{n}.py"]) for n in range(4)])
+        night = self.make_night([ticket("LAG-1", "Big one")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+
+        self.assertEqual(self.engine_starts(), ["LAG-100", "LAG-101", "LAG-102"])
+        report = self.project_updates()[0][1]
+        self.assertIn("open-PR cap", report)
+        self.assertIn("LAG-103", report)
+
+    def test_an_existing_open_pr_count_is_read_from_gh(self):
+        os.environ["FAKE_GH_OPEN_NIGHTLY"] = "3"
+        os.environ["FAKE_PLAN_JSON"] = self.plan(
+            self.unit("A", ["a.py"]), self.unit("B", ["b.py"]))
+        night = self.make_night([ticket("LAG-1", "Big one")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+        self.assertEqual(self.linear.created, ["LAG-100", "LAG-101"])
+        self.assertEqual(self.engine_starts(), [])
+        self.assertTrue(any("waits at the cap" in line for line in self.logs), self.logs)
+
+    def test_a_dry_run_shows_the_planned_units_and_writes_nothing(self):
+        os.environ["FAKE_PLAN_JSON"] = self.plan(
+            self.unit("Schema", ["app.py"]),
+            self.unit("Logic", ["logic.py"], est=60))
+        night = self.make_night([ticket("LAG-1", "Big one")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)),
+                                dry_run=True)
+        self.assertEqual(night.run(), 0)
+        self.assertEqual(self.linear.writes, [])
+        self.assertEqual(self.gh_calls(), [])
+        self.assertEqual(self.engine_starts(), [])
+        self.assertTrue(any("plan has 2 unit(s)" in line for line in self.logs))
+        self.assertTrue(any("unit 1: Schema" in line for line in self.logs))
+        self.assertTrue(any("would create 2 Sub-tickets" in line for line in self.logs))
+
+
+class PlanHardeningTest(PlanTest):
+    """The 2026-12-13 review scenarios A-H (ADR 0013, ADR 0014), as regressions."""
+
+    def night(self, linear=None, dry_run=False, tickets=None):
+        if tickets is None and linear is None:
+            tickets = [ticket("LAG-1", "Big")]
+        return self.make_night(tickets, AdvancingClock(datetime(2026, 12, 13, 0, 1)),
+                               linear=linear, dry_run=dry_run)
+
+    def mark_done(self, linear, ident):
+        for issue in linear.tickets:
+            if issue["identifier"] == ident:
+                issue["state"] = {"type": "completed", "name": "Done"}
+            for node in issue["children"]["nodes"]:
+                if node["identifier"] == ident:
+                    node["state"] = {"type": "completed"}
+            for relation in issue["inverseRelations"]["nodes"]:
+                if relation["issue"]["identifier"] == ident:
+                    relation["issue"]["state"] = {"type": "completed"}
+
+    def parent_done(self):
+        return [write for write in self.linear.writes
+                if write[0] == "update" and write[1] == "LAG-1" and write[2] == "st-done"]
+
+    def test_A_green_prs_keep_the_parent_open_until_every_unit_is_done(self):
+        os.environ["FAKE_PLAN_JSON"] = self.plan(self.unit("A", ["a.py"]),
+                                                 self.unit("B", ["b.py"]))
+        linear = FakeLinear([ticket("LAG-1", "Big")])
+        self.night(linear).run()
+        self.assertEqual(len(self.pr_creates()), 2)
+        self.assertEqual(self.parent_done(), [])
+        self.mark_done(linear, "LAG-100")
+        self.night(linear).run()
+        self.assertEqual(self.parent_done(), [])
+        self.mark_done(linear, "LAG-101")
+        self.night(linear).run()
+        self.assertEqual(len(self.parent_done()), 1)
+
+    def test_B_the_unit_is_read_back_from_linear_on_a_later_night(self):
+        os.environ["FAKE_PLAN_JSON"] = self.plan(
+            self.unit("A", ["a.py"], est=77), self.unit("B", ["b.py"], est=88, depends=[1]))
+        linear = FakeLinear([ticket("LAG-1", "Big")])
+        self.night(linear).run()
+        child = next(t for t in linear.tickets if t["identifier"] == "LAG-101")
+        record = nightly.read_tagged(nightly.UNIT_TAG, child["description"])
+        self.assertEqual((record["index"], record["est_lines"], record["depends_on"]),
+                         (1, 88, [0]))
+        self.mark_done(linear, "LAG-100")
+        self.logs.clear()
+        self.night(linear).run()
+        self.assertTrue(any(line.startswith("unit LAG-101: est 88, counted")
+                            for line in self.logs), self.logs)
+
+    def test_C_a_linear_failure_halfway_is_repaired_from_the_recorded_plan(self):
+        os.environ["FAKE_PLAN_JSON"] = self.plan(
+            self.unit("A", ["a.py"]), self.unit("B", ["b.py"], depends=[1]),
+            self.unit("C", ["c.py"]))
+        linear = FakeLinear([ticket("LAG-1", "Big")])
+        original, failed = linear.create_issue, []
+
+        def flaky(inputs):
+            if len(linear.created) == 1 and not failed:
+                failed.append(True)
+                raise RuntimeError("simulated Linear 500")
+            return original(inputs)
+        linear.create_issue = flaky
+        self.night(linear).run()
+        self.assertEqual(failed, [True])
+        self.assertEqual(linear.created, ["LAG-100", "LAG-101", "LAG-102"])
+        titles = [t["title"] for t in linear.tickets if t["identifier"] != "LAG-1"]
+        self.assertEqual(sorted(titles), ["A", "B", "C"])
+        b = next(t["identifier"] for t in linear.tickets if t["title"] == "B")
+        self.assertEqual(linear.relations, [("LAG-100", b)])
+        self.assertEqual(self.parent_done(), [])
+
+    def test_D_the_fallback_split_uses_the_same_units_and_validation(self):
+        self.write_registry(limit=10)
+        os.environ["FAKE_ENGINE_MODES"] = "LAG-1:bigpr"
+        os.environ["FAKE_SPLIT_JSON"] = json.dumps({"units": [
+            {"title": "X", "delivers": "x", "files": ["x.py"], "est_lines": 5,
+             "depends_on": [], "test_target": "tests/test_x.py"},
+            {"title": "Y", "delivers": "y", "files": ["y.py"], "est_lines": 5,
+             "depends_on": [1], "test_target": "tests/test_y.py"}]})
+        self.night().run()
+        creates = [write for write in self.linear.writes if write[0] == "create"]
+        self.assertEqual(len(creates), 2)
+        self.assertIn("Test target: tests/test_x.py", creates[0][2]["description"])
+        self.assertIn(nightly.UNIT_TAG, creates[1][2]["description"])
+        self.assertEqual(self.linear.relations, [("LAG-100", "LAG-101")])
+
+    def test_D_a_fallback_split_without_test_targets_is_refused(self):
+        self.write_registry(limit=10)
+        os.environ["FAKE_ENGINE_MODES"] = "LAG-1:bigpr"
+        os.environ["FAKE_SPLIT_JSON"] = json.dumps({"units": [
+            {"title": "X", "delivers": "x", "files": ["x.py"], "est_lines": 5},
+            {"title": "Y", "delivers": "y", "files": ["y.py"], "est_lines": 5}]})
+        self.night().run()
+        self.assertEqual(self.linear.created, [])
+        self.assertTrue(any("the split was rejected twice" in body
+                            and "names no test target" in body
+                            for body in self.comments_on("LAG-1")))
+
+    def test_E_a_dry_run_waits_at_the_open_pr_cap_like_a_real_night(self):
+        os.environ["FAKE_GH_OPEN_NIGHTLY"] = "3"
+        sub = ticket("LAG-7", "Unit", parent={"id": "LAG-6", "identifier": "LAG-6"})
+        self.night(dry_run=True, tickets=[sub]).run()
+        self.assertTrue(any("waits at the cap" in line for line in self.logs), self.logs)
+        self.assertEqual(self.engine_lines(), [])
+        self.assertEqual(self.linear.writes, [])
+
+    def test_F_zero_based_depends_on_is_rejected_not_guessed(self):
+        os.environ["FAKE_PLAN_SEQ"] = json.dumps([
+            self.plan(self.unit("A", ["a.py"]), self.unit("B", ["b.py"], depends=[0]),
+                      self.unit("C", ["c.py"], depends=[1]))] * 2)
+        self.night().run()
+        self.assertEqual(self.linear.created, [])
+        self.assertTrue(any("depends_on numbers count from 1" in body
+                            for body in self.comments_on("LAG-1")))
+
+    def test_G_a_reply_that_is_not_json_gets_one_re_plan(self):
+        os.environ["FAKE_PLAN_SEQ"] = json.dumps([
+            "Sure! Here is my plan: units A and B.",
+            self.plan(self.unit("Only", ["app.py"]))])
+        self.night().run()
+        self.assertEqual(self.engine_starts(), ["LAG-1"])
+        self.assertTrue(any("plan 1 rejected" in line for line in self.logs))
+
+    def test_H_the_plan_call_is_short_read_only_and_leaves_nothing(self):
+        os.environ["FAKE_PLAN_WRITES"] = "1"
+        self.night().run()
+        lines = self.engine_lines()
+        self.assertIn("plan-turns 30", lines)
+        self.assertIn("plan-disallowed Bash,Edit,MultiEdit,Write,NotebookEdit", lines)
+        self.assertIn("turns 150", lines)
+        branch = next(b for b in self.origin_branches() if b.startswith("nightly/lag-1"))
+        self.assertFalse(self.origin_has("stray_from_plan.py", ref=branch))
+
+
+class PlanValidateTest(unittest.TestCase):
+    """The shared Heim validator, loaded exactly as Nightly loads it."""
+
+    def setUp(self):
+        self.planlib = nightly.load_planlib()
+
+    def unit(self, title="A", files=("app.py",), est=50, depends=(),
+             test="tests/test_a.py"):
+        return {"title": title, "delivers": "x", "files": list(files),
+                "est_lines": est, "depends_on": list(depends),
+                "test_target": test}
+
+    def test_the_shared_validator_lives_in_heim(self):
+        self.assertEqual(Path(nightly.planlib_path()).name, "planlib.py")
+        self.assertTrue(Path(nightly.planlib_path()).is_file())
+
+    def test_a_valid_plan_passes(self):
+        units, problems = self.planlib.parse_and_validate(
+            json.dumps({"units": [self.unit()]}), 300)
+        self.assertEqual(problems, [])
+        self.assertEqual(units[0]["title"], "A")
+
+    def test_too_many_units(self):
+        units = [self.unit(f"U{n}", [f"f{n}.py"]) for n in range(6)]
+        problems = self.planlib.validate_plan(units, 300)
+        self.assertTrue(any("6 units (limit 5)" in p for p in problems))
+
+    def test_a_dependency_cycle(self):
+        units = [self.unit("A", ["a.py"], depends=[1]),
+                 self.unit("B", ["b.py"], depends=[0])]
+        problems = self.planlib.validate_plan(units, 300)
+        self.assertTrue(any("dependency cycle" in p for p in problems))
+
+    def test_estimate_above_sixty_percent(self):
+        problems = self.planlib.validate_plan([self.unit(est=181)], 300)
+        self.assertTrue(any("estimates 181 lines" in p for p in problems))
+        self.assertEqual(self.planlib.validate_plan([self.unit(est=180)], 300), [])
+
+    def test_independent_units_may_not_share_a_file(self):
+        units = [self.unit("A", ["shared.py"]), self.unit("B", ["shared.py"],
+                                                          test="tests/test_b.py")]
+        problems = self.planlib.validate_plan(units, 300)
+        self.assertTrue(any("share a file" in p for p in problems))
+
+    def test_dependent_units_may_share_a_file(self):
+        units = [self.unit("A", ["shared.py"]),
+                 self.unit("B", ["shared.py"], depends=[0], test="tests/test_b.py")]
+        self.assertEqual(self.planlib.validate_plan(units, 300), [])
+
+    def test_a_unit_must_name_a_test_target(self):
+        problems = self.planlib.validate_plan([self.unit(test="")], 300)
+        self.assertTrue(any("names no test target" in p for p in problems))
+
+    def test_a_test_file_counts_as_the_test_target(self):
+        unit = self.unit(files=["app.py", "tests/test_x.py"], test="")
+        self.assertEqual(self.planlib.validate_plan([unit], 300), [])
+
+    def test_a_docs_only_unit_needs_no_test(self):
+        unit = self.unit(files=["docs/note.md"], test="")
+        self.assertEqual(self.planlib.validate_plan([unit], 300), [])
+
+    def test_dependencies_are_numbers_counted_from_one(self):
+        text = json.dumps({"units": [
+            self.unit("First", ["a.py"]),
+            self.unit("Second", ["b.py"], depends=[1], test="tests/test_b.py"),
+            self.unit("Third", ["c.py"], depends=[2], test="tests/test_c.py")]})
+        units, problems = self.planlib.parse_and_validate(text, 300)
+        self.assertEqual(problems, [])
+        self.assertEqual(units[1]["depends_on"], [0])
+        self.assertEqual(units[2]["depends_on"], [1])
+
+    def test_zero_and_negative_dependencies_are_rejected(self):
+        for bad in (0, -1):
+            text = json.dumps({"units": [self.unit("A", ["a.py"]),
+                                         self.unit("B", ["b.py"], depends=[bad],
+                                                   test="tests/test_b.py")]})
+            _units, problems = self.planlib.parse_and_validate(text, 300)
+            self.assertTrue(any("count from 1" in p for p in problems), problems)
+
+    def test_the_schema_version_is_exposed(self):
+        self.assertGreaterEqual(self.planlib.SCHEMA_VERSION, 3)
+
+    def test_a_title_or_a_missing_unit_as_dependency_is_rejected(self):
+        for bad in ("First", 3):
+            text = json.dumps({"units": [self.unit("First", ["a.py"]),
+                                         self.unit("B", ["b.py"], depends=[bad])]})
+            _units, problems = self.planlib.parse_and_validate(text, 300)
+            self.assertTrue(problems, bad)
+
+    def test_duplicate_unit_titles_are_rejected(self):
+        text = json.dumps({"units": [self.unit("A", ["a.py"]),
+                                     self.unit("A", ["b.py"])]})
+        _units, problems = self.planlib.parse_and_validate(text, 300)
+        self.assertTrue(any("repeat a title" in p for p in problems))
+
+    def test_a_reply_without_json_is_rejected(self):
+        _units, problems = self.planlib.parse_and_validate("I cannot plan this.", 300)
+        self.assertTrue(any("no JSON object" in p for p in problems))
+
+    def test_the_plan_is_found_after_tool_output(self):
+        text = ('Read app.py {"tool":"Read","path":"app.py"} and tests.\n'
+                "Here is the plan:\n" +
+                json.dumps({"units": [self.unit()]}))
+        units, problems = self.planlib.parse_and_validate(text, 300)
+        self.assertEqual(problems, [])
+        self.assertEqual(units[0]["title"], "A")
 
 
 class SelfMergeTest(NightCase):

@@ -18,6 +18,7 @@ retry_minutes = 10              # retry interval when the reset time is unknown
 
 [splitting]
 max_subtickets = 5              # at most this many Sub-tickets per Ticket, one level deep
+unit_margin_pct = 60            # a unit may estimate at most this % of the PR limit (ADR 0013)
 
 [report]
 # Linear project Nightly; the Night report is posted there as a project update.
@@ -39,10 +40,15 @@ model = "deepseek-v4.1-flash:cloud"
 launch = "ollama launch claude --model {model} --yes -- --permission-mode bypassPermissions -p"
 turn_cap = 150                  # Claude Code --max-turns per Attempt
 time_cap_minutes = 90           # kill one Attempt after this long
+# The plan call (ADR 0013) only reads: fewer turns, less time, no shell or edit tools.
+plan_turn_cap = 30
+plan_time_cap_minutes = 10
+plan_disallowed_tools = ["Bash", "Edit", "MultiEdit", "Write", "NotebookEdit"]
 
 [gates]
 fix_rounds = 2                  # fix rounds when the repo checks fail
 max_changed_lines = 300         # default PR limit; a repo entry may override it
+max_open_prs = 3                # unmerged Nightly PRs per repo; units wait at the cap
 protected = [".github/", ".env", ".secrets", ".venv/", "venv/", "node_modules/", ".git/"]
 
 [github]
@@ -56,3 +62,4 @@ lock = "~/Library/Application Support/nightly/lock"
 # Shared with Familiar: rules.md and one Guide per language, next to the Registry.
 guides = "~/Documents/Obsidian/Heim/agents/guides"
 claude_settings = "~/Library/Application Support/nightly/claude-settings.json"
+# planlib = "~/Documents/Obsidian/Heim/agents/planlib.py"   # default: next to the Registry
