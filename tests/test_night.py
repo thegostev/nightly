@@ -39,19 +39,22 @@ def git(cwd, *args):
 
 def ticket(ident, title="Do the thing", priority=2, labels=("ready-for-agent",),
            state="backlog", children=(), children_done=(), blocked_by=(), delegate=None,
-           slug="abc123", created="2026-12-01T00:00:00Z",
-           project_name="Other", project_status="started", initiatives=()):
+           slug="abc123", created="2026-12-01T00:00:00Z", url="",
+           project_name="Other", project_status="started", initiatives=(),
+           project_id="proj-abc", parent=None):
     return {
         "id": ident, "identifier": ident, "title": title,
-        "description": "Make it so.", "url": "", "priority": priority,
+        "description": "Make it so.", "url": url or f"https://linear.app/lage/issue/{ident}",
+        "priority": priority,
         "createdAt": created, "state": {"type": state, "name": state},
         "labels": {"nodes": [{"id": LABEL_IDS.get(name, name), "name": name}
                              for name in labels]},
         "project": {
-            "slugId": slug, "name": project_name,
+            "id": project_id, "slugId": slug, "name": project_name,
             "status": {"type": project_status},
             "initiatives": {"nodes": [{"name": name} for name in initiatives]},
         },
+        "parent": parent,
         "delegate": delegate,
         "children": {"nodes": [
             *({"identifier": c, "state": {"type": "backlog"}} for c in children),
@@ -72,6 +75,10 @@ class FakeLinear:
         self.calls = 0
         self.comment_bodies = {}
         self.writes = []
+        self.created = []
+        self.project_updates = []
+        self.fail_comment_marker = None
+        self.failed_comments = []
         self._labels = {"ready-for-agent": "lbl-ready", "ready-for-human": "lbl-human"}
         self._states = {"Backlog": "st-backlog", "Todo": "st-todo",
                         "In Progress": "st-progress", "Done": "st-done"}
@@ -84,11 +91,55 @@ class FakeLinear:
         return list(self.comment_bodies.get(issue_id, []))
 
     def create_comment(self, issue_id, body):
+        if self.fail_comment_marker and self.fail_comment_marker in body:
+            self.failed_comments.append(body)
+            raise RuntimeError("simulated Linear 500")
         self.comment_bodies.setdefault(issue_id, []).append(body)
         self.writes.append(("comment", issue_id, body))
 
     def team_meta(self, team):
-        return {"labels": dict(self._labels), "states": dict(self._states)}
+        return {"id": "team-lag", "labels": dict(self._labels),
+                "states": dict(self._states)}
+
+    def sub_issues(self, parent_id):
+        children = [issue for issue in self.tickets
+                    if (issue.get("parent") or {}).get("id") == parent_id]
+        return [{"id": issue["id"], "identifier": issue["identifier"],
+                 "state": copy.deepcopy(issue["state"]),
+                 "comments": {"nodes": [
+                     {"body": body}
+                     for body in self.comment_bodies.get(issue["id"], [])]}}
+                for issue in children]
+
+    def create_issue(self, inputs):
+        parent_id = inputs.get("parentId")
+        parent = next((issue for issue in self.tickets
+                       if issue["id"] == parent_id), None)
+        number = 100 + len(self.created)
+        ident = f"LAG-{number}"
+        project = copy.deepcopy(parent["project"]) if parent else {
+            "id": inputs.get("projectId", "proj-abc"), "slugId": "abc123",
+            "name": "Other", "status": {"type": "started"}, "initiatives": {"nodes": []}}
+        issue = ticket(
+            ident, title=inputs.get("title", ""),
+            priority=inputs.get("priority", 0), state="backlog",
+            url=f"https://linear.app/lage/issue/{ident}",
+            project_name=project.get("name", "Other"),
+            project_id=project.get("id", "proj-abc"),
+            parent={"id": parent_id, "identifier": parent["identifier"]}
+            if parent else None)
+        issue["description"] = inputs.get("description", "")
+        self.tickets.append(issue)
+        if parent is not None:
+            parent["children"]["nodes"].append(
+                {"identifier": ident, "state": {"type": "backlog"}})
+        self.created.append(ident)
+        self.writes.append(("create", ident, inputs))
+        return ident
+
+    def project_update(self, project_id, body):
+        self.project_updates.append((project_id, body))
+        self.writes.append(("project-update", project_id, body))
 
     def update_issue(self, issue_id, state_id=None, label_ids=None):
         self.writes.append(("update", issue_id, state_id, label_ids))
@@ -126,6 +177,61 @@ class FixedClock:
         return self.value
 
 
+class SleepClock:
+    """A clock whose sleep moves time forward and records the wait."""
+
+    def __init__(self, start, step=timedelta(0)):
+        self.current = start
+        self.step = step
+        self.slept = []
+
+    def __call__(self):
+        value = self.current + self.step
+        self.current += self.step
+        return value
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.current += timedelta(seconds=seconds)
+
+
+class FakeQuota:
+    """Session/weekly balance with scripted session readings."""
+
+    def __init__(self, session=None, reset=None, weekly=None,
+                 retry_seconds=600, cap=70.0):
+        self.sessions = list(session or [])
+        self.reset = reset
+        self.weekly_seq = list(weekly) if isinstance(weekly, list) else None
+        self.weekly_index = -1
+        self.weekly_remaining = (self.weekly_seq[0] if self.weekly_seq else weekly)
+        self.retry_seconds = retry_seconds
+        self.weekly_cap_pct = cap
+
+    def refresh(self):
+        if self.weekly_seq is not None:
+            self.weekly_index = min(self.weekly_index + 1, len(self.weekly_seq) - 1)
+            self.weekly_remaining = self.weekly_seq[self.weekly_index]
+
+    def session_remaining(self):
+        if self.sessions:
+            return self.sessions.pop(0)
+        return 100.0
+
+    def session_reset(self):
+        return self.reset
+
+    def weekly_remaining(self):
+        return self.weekly_remaining
+
+    def weekly_used(self):
+        return None if self.weekly_remaining is None else 100.0 - self.weekly_remaining
+
+    def over_weekly_cap(self):
+        used = self.weekly_used()
+        return used is not None and used > self.weekly_cap_pct
+
+
 ENGINE = """#!/usr/bin/env python3
 import os, re, subprocess, sys, time
 argv = sys.argv[1:]
@@ -142,6 +248,12 @@ def write(path, text):
         os.makedirs(folder, exist_ok=True)
     with open(path, "w") as fh:
         fh.write(text)
+if "Split Ticket" in prompt and "Reply with only JSON" in prompt:
+    note("split %s" % ident)
+    print(os.environ.get("FAKE_SPLIT_JSON") or
+          '{"sub_tickets": [{"title": "First slice", "delivers": "the first thing"},'
+          ' {"title": "Second slice", "delivers": "the second thing"}]}')
+    sys.exit(0)
 note("start %s %s" % (ident, os.getcwd()))
 if "--settings" in argv:
     settings = open(argv[argv.index("--settings") + 1]).read()
@@ -157,10 +269,18 @@ if "--max-turns" in argv:
 modes = dict(part.split(":", 1) for part in
              os.environ.get("FAKE_ENGINE_MODES", "").split(",") if part)
 mode = modes.get(ident, os.environ.get("FAKE_ENGINE_MODE", ""))
+resumed = "Resume this Paused Ticket" in prompt
+if resumed:
+    note("handoff %s" % ident)
+if resumed and mode in ("", "quota"):
+    mode = "resume"
 if mode == "fail":
     print("the model crashed")
     sys.exit(1)
 if mode == "empty":
+    sys.exit(0)
+if mode == "split":
+    print("NIGHTLY_SPLIT: the whole feature is too big for one PR")
     sys.exit(0)
 if mode == "dirty":
     with open("app.py", "a") as fh:
@@ -168,6 +288,9 @@ if mode == "dirty":
     sys.exit(0)
 if mode == "docs":
     write("docs/note.md", "# Note\\n")
+elif mode == "resume":
+    write("app.py", "print('continued')\\n")
+    write("tests/test_impl.py", "def test_ok(): pass\\n")
 elif mode == "protected":
     write(".github/ci.yml", "name: ci\\non: push\\n")
     write("tests/test_impl.py", "def test_ok(): pass\\n")
@@ -190,6 +313,13 @@ env.update({"GIT_AUTHOR_NAME": "nightly", "GIT_AUTHOR_EMAIL": "nightly@test",
             "GIT_COMMITTER_NAME": "nightly", "GIT_COMMITTER_EMAIL": "nightly@test"})
 subprocess.run(["git", "add", "-A"], check=True, env=env)
 subprocess.run(["git", "commit", "-m", "feat: " + ident], check=True, env=env)
+if mode == "quota":
+    fixture = os.environ.get("FAKE_QUOTA_OUT", "")
+    print(open(fixture).read() if fixture and os.path.exists(fixture)
+          else "API Error: 429 usage limit exceeded")
+    sys.exit(1)
+if mode == "slow":
+    time.sleep(30)
 if mode == "turncap":
     print("Error: Reached max turns (150)")
     sys.exit(1)
@@ -209,6 +339,12 @@ if args[:2] == ["pr", "create"]:
     number = sum(1 for line in lines if '"pr", "create"' in line) + 1
     print("https://github.com/x/demo/pull/%d" % number)
     sys.exit(0)
+if args[:2] == ["pr", "view"]:
+    existing = os.environ.get("FAKE_GH_EXISTING")
+    if existing:
+        print(existing)
+        sys.exit(0)
+    sys.exit(1)
 if args[:2] == ["pr", "checks"]:
     sys.exit(1 if os.environ.get("FAKE_GH_CHECKS") == "fail" else 0)
 sys.exit(0)
@@ -244,7 +380,9 @@ class NightCase(unittest.TestCase):
         os.environ["FAKE_ENGINE_LOG"] = str(self.engine_log)
         os.environ["FAKE_ENGINE_SETTINGS_LOG"] = str(self.settings_log)
         os.environ["FAKE_GH_LOG"] = str(self.gh_log)
-        for key in ("FAKE_ENGINE_MODE", "FAKE_ENGINE_MODES", "FAKE_GH_CHECKS"):
+        os.environ["FAKE_QUOTA_OUT"] = str(ROOT / "tests" / "fixtures" / "quota_out.txt")
+        for key in ("FAKE_ENGINE_MODE", "FAKE_ENGINE_MODES", "FAKE_GH_CHECKS",
+                    "FAKE_SPLIT_JSON", "FAKE_GH_EXISTING"):
             os.environ.pop(key, None)
         self.addCleanup(self.restore_env)
         self.logs = []
@@ -252,7 +390,8 @@ class NightCase(unittest.TestCase):
     def restore_env(self):
         os.environ["PATH"] = self.old_path
         for key in ("FAKE_ENGINE_LOG", "FAKE_ENGINE_SETTINGS_LOG", "FAKE_GH_LOG",
-                    "FAKE_ENGINE_MODE", "FAKE_ENGINE_MODES", "FAKE_GH_CHECKS"):
+                    "FAKE_ENGINE_MODE", "FAKE_ENGINE_MODES", "FAKE_GH_CHECKS",
+                    "FAKE_QUOTA_OUT", "FAKE_SPLIT_JSON", "FAKE_GH_EXISTING"):
             os.environ.pop(key, None)
 
     def write_script(self, name, body):
@@ -275,10 +414,10 @@ class NightCase(unittest.TestCase):
         git(self.src, "push", "-u", "origin", "main")
         git(self.src, "remote", "set-head", "origin", "main")
 
-    def write_registry(self, limit=300):
+    def write_registry(self, limit=300, path=None):
         self.registry_path.write_text(
             f"""[repos.demo]
-path = {json.dumps(str(self.src))}
+path = {json.dumps(path or str(self.src))}
 github = "x/demo"
 linear_projects = ["abc123"]
 checks = {{ tests = "true" }}
@@ -286,14 +425,15 @@ max_changed_lines = {limit}
 require_ci = true
 """)
 
-    def write_config(self, brake=3, time_cap=0.05):
+    def write_config(self, brake=3, time_cap=0.05, min_start=45, end="06:00",
+                     max_subs=5):
         self.config_path.write_text(
             f"""registry = {json.dumps(str(self.registry_path))}
 
 [night]
 start = "00:01"
-end = "06:00"
-min_start_minutes = 45
+end = {json.dumps(end)}
+min_start_minutes = {min_start}
 brake_count = {brake}
 
 [linear]
@@ -301,8 +441,20 @@ team = "LAG"
 ready_label = "ready-for-agent"
 human_label = "ready-for-human"
 todo_state = "Todo"
+done_state = "Done"
 maintenance_project = "Maintenance & Enablement"
 initiative = "Making"
+
+[quota]
+url = "http://localhost:11434/api/balance"
+weekly_cap_pct = 70
+retry_minutes = 10
+
+[splitting]
+max_subtickets = {max_subs}
+
+[report]
+project_id = "proj-nightly"
 
 [engine]
 model = "test-model"
@@ -326,8 +478,9 @@ guides = {json.dumps(str(self.guides))}
 claude_settings = {json.dumps(str(self.tmp / "claude-settings.json"))}
 """)
 
-    def make_night(self, tickets, clock, dry_run=False, issue=None):
-        self.linear = FakeLinear(tickets)
+    def make_night(self, tickets, clock, dry_run=False, issue=None, quota=None,
+                   linear=None):
+        self.linear = linear or FakeLinear(tickets)
         config = nightly.load_config(str(self.config_path))
         registry = nightly.Registry(str(self.registry_path))
         queue = nightly.Queue(self.linear, registry, config.get("linear"))
@@ -336,7 +489,8 @@ claude_settings = {json.dumps(str(self.tmp / "claude-settings.json"))}
             config, queue, nightly.Engine(config.get("engine")),
             nightly.Gates(config.get("gates")), nightly.GitHub(config.get("github")),
             config["paths"]["work_root"], tracker=tracker, clock=clock,
-            dry_run=dry_run, issue=issue, log_fn=self.logs.append)
+            dry_run=dry_run, issue=issue, log_fn=self.logs.append,
+            quota=quota, sleep_fn=getattr(clock, "sleep", None))
         return night
 
     def gh_calls(self):
@@ -359,6 +513,13 @@ claude_settings = {json.dumps(str(self.tmp / "claude-settings.json"))}
 
     def comments_on(self, ident):
         return self.linear.comment_bodies.get(ident, [])
+
+    def project_updates(self):
+        return self.linear.project_updates
+
+    def engine_starts(self):
+        return [line.split()[1] for line in self.engine_lines()
+                if line.startswith("start ")]
 
 
 class TwoTicketsTest(NightCase):
@@ -479,6 +640,9 @@ class WindowTest(NightCase):
         self.assertEqual(night.run(), 0)
         self.assertEqual(self.linear.calls, 0)
         self.assertFalse(self.engine_log.exists())
+        updates = self.project_updates()
+        self.assertEqual(len(updates), 1)
+        self.assertIn("had already ended", updates[0][1])
 
 
 class DryRunTest(NightCase):
@@ -781,9 +945,9 @@ class GateNightTest(NightCase):
         self.assertEqual(self.run_with("bigcommit"), 0)
         self.assert_stopped_with_reason("limit 200")
 
-    def test_a_too_big_pr_stops_the_attempt(self):
+    def test_a_too_big_pr_is_split_instead_of_stopped(self):
         self.assertEqual(self.run_with("bigpr", limit=10), 0)
-        self.assert_stopped_with_reason("changed lines (limit 10)")
+        self.assertEqual(self.linear.created, ["LAG-100", "LAG-101"])
 
     def test_a_docs_only_change_ships_a_green_pr(self):
         self.assertEqual(self.run_with("docs"), 0)
@@ -802,6 +966,438 @@ class OversizedCommitBodyTest(NightCase):
         self.assertEqual(len(creates), 1)
         body = creates[0][creates[0].index("--body") + 1]
         self.assertIn("Oversized commits", body)
+
+
+class QuotaTest(unittest.TestCase):
+    def test_the_real_balance_fixture_is_parsed(self):
+        data = json.loads((ROOT / "tests" / "fixtures" / "balance-legacy.json").read_text())
+        quota = nightly.Quota({"url": "http://test/balance"}, fetch=lambda: data)
+        self.assertAlmostEqual(quota.session_remaining(), 96.85, delta=0.01)
+        self.assertAlmostEqual(quota.weekly_used(), 51.98, delta=0.01)
+        self.assertIsNotNone(quota.session_reset())
+        self.assertFalse(quota.session_exhausted())
+        self.assertFalse(quota.over_weekly_cap())
+
+    def test_exhausted_session_and_weekly_cap(self):
+        data = {"included": {"session": {"remaining_percent": 0,
+                                         "resets_at": "2026-12-13T05:00:00Z"},
+                             "weekly": {"remaining_percent": 20,
+                                        "resets_at": "2026-12-14T00:00:00Z"}}}
+        quota = nightly.Quota({}, fetch=lambda: data)
+        self.assertTrue(quota.session_exhausted())
+        self.assertTrue(quota.over_weekly_cap())
+        self.assertAlmostEqual(quota.weekly_used(), 80.0)
+
+    def test_an_unreachable_balance_endpoint_is_not_an_error(self):
+        quota = nightly.Quota({}, fetch=lambda: None)
+        self.assertIsNone(quota.session_remaining())
+        self.assertIsNone(quota.weekly_used())
+        self.assertFalse(quota.session_exhausted())
+        self.assertFalse(quota.over_weekly_cap())
+
+
+class InfraFailureTest(NightCase):
+    def test_a_transient_work_copy_error_does_not_mark_the_ticket_human(self):
+        self.write_registry(path=str(self.tmp / "missing-repo"))
+        night = self.make_night([ticket("LAG-1")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+        self.assertFalse([write for write in self.linear.writes
+                          if write[0] == "update"])
+        self.assertTrue(any("could not prepare the work copy" in line
+                            for line in self.logs))
+        self.assertIn("**Errors (1)**", self.project_updates()[0][1])
+
+    def test_a_linear_write_failure_does_not_abort_the_night_or_the_report(self):
+        night = self.make_night([ticket("LAG-1")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.linear.fail_comment_marker = nightly.SHIPPED_MARKER
+        self.assertEqual(night.run(), 0)
+        self.assertEqual(len(self.pr_creates()), 1)
+        self.assertTrue(any(nightly.SHIPPED_MARKER in body
+                            for body in self.linear.failed_comments))
+        self.assertEqual(len(self.project_updates()), 1)
+
+
+class PausedQueueTest(NightCase):
+    def test_a_paused_ticket_is_first_and_found_only_by_the_marker(self):
+        tickets = [ticket("LAG-1", project_name="Elsewhere"),
+                   ticket("LAG-2", project_name="Maintenance & Enablement")]
+        linear = FakeLinear(tickets)
+        linear.comment_bodies["LAG-1"] = [
+            nightly.PAUSE_MARKER + "\nBranch: nightly/lag-1-do-the-thing\n"
+            "Stopped at: abc123 feat\nResets at: unknown; retrying every 10 minutes"]
+        config = nightly.load_config(str(self.config_path))
+        queue = nightly.Queue(linear, nightly.Registry(str(self.registry_path)),
+                              config.get("linear"))
+        ranked, skipped = queue.collect()
+        self.assertEqual(ranked[0].identifier, "LAG-1")
+        self.assertTrue(ranked[0].paused)
+        self.assertEqual(ranked[0].pause["branch"], "nightly/lag-1-do-the-thing")
+        self.assertEqual(skipped, [])
+        self.assertFalse(self.work_root.exists())
+
+
+class PauseResumeTest(NightCase):
+    def test_quota_out_pauses_and_the_same_ticket_resumes_first(self):
+        os.environ["FAKE_ENGINE_MODES"] = "LAG-1:quota"
+        clock = SleepClock(datetime(2026, 12, 13, 0, 1))
+        quota = FakeQuota(session=[0.0, 0.0, 100.0],
+                          reset=datetime(2026, 12, 13, 0, 11), weekly=40.0)
+        night = self.make_night([ticket("LAG-1", "First"), ticket("LAG-2", "Second")],
+                                clock, quota=quota)
+        self.assertEqual(night.run(), 0)
+
+        self.assertEqual(self.engine_starts(), ["LAG-1", "LAG-1", "LAG-2"])
+        self.assertEqual(len(self.pr_creates()), 2)
+        self.assertTrue(any(b.startswith("nightly/lag-1-")
+                            for b in self.origin_branches()))
+        pauses = [body for body in self.comments_on("LAG-1")
+                  if nightly.PAUSE_MARKER in body]
+        self.assertEqual(len(pauses), 1)
+        self.assertIn("Branch: nightly/lag-1-", pauses[0])
+        self.assertEqual(clock.slept, [600])
+        starts = [line for line in self.engine_lines() if line.startswith("start ")]
+        self.assertNotEqual(starts[0].split()[2], starts[1].split()[2])  # new work copy
+        self.assertTrue(any("resumed from a Pause" in line for line in self.logs))
+        report = self.project_updates()[0][1]
+        self.assertIn("**Shipped (2)**", report)
+        self.assertNotIn("**Paused (1)**", report)   # it resumed and shipped
+        self.assertIn("Quota waits: 1", report)
+
+    def test_without_a_reset_time_it_retries_every_ten_minutes(self):
+        os.environ["FAKE_ENGINE_MODES"] = "LAG-1:quota"
+        clock = SleepClock(datetime(2026, 12, 13, 0, 1))
+        quota = FakeQuota(session=[0.0, 0.0, 0.0, 100.0], reset=None, weekly=40.0)
+        night = self.make_night([ticket("LAG-1")], clock, quota=quota)
+        self.assertEqual(night.run(), 0)
+        self.assertEqual(clock.slept, [600, 600])
+        self.assertTrue(any("retry in 10 minutes" in line for line in self.logs))
+
+    def test_the_end_of_the_night_pauses_the_running_attempt(self):
+        self.write_config(time_cap=120, min_start=0, end="00:01:02")
+        os.environ["FAKE_ENGINE_MODE"] = "slow"
+        clock = FixedClock(datetime(2026, 12, 13, 0, 1))
+        night = self.make_night([ticket("LAG-1")], clock,
+                                quota=FakeQuota(weekly=40.0))
+        self.assertEqual(night.run(), 0)
+
+        self.assertEqual(self.pr_creates(), [])
+        self.assertTrue(any(b.startswith("nightly/lag-1-")
+                            for b in self.origin_branches()))
+        self.assertTrue(any(nightly.PAUSE_MARKER in body
+                            for body in self.comments_on("LAG-1")))
+        self.assertIn("the Night window ended", self.comments_on("LAG-1")[0])
+        report = self.project_updates()[0][1]
+        self.assertIn("a Ticket Paused at the end of the Night", report)
+
+    def test_weekly_usage_over_the_cap_ends_the_night_before_any_attempt(self):
+        clock = FixedClock(datetime(2026, 12, 13, 0, 1))
+        night = self.make_night([ticket("LAG-1")], clock,
+                                quota=FakeQuota(weekly=20.0))
+        self.assertEqual(night.run(), 1)
+        self.assertFalse(self.engine_log.exists())
+        self.assertTrue(any("weekly Ollama usage (80.0%) passed the 70% cap" in line
+                            for line in self.logs))
+        report = self.project_updates()[0][1]
+        self.assertIn("weekly Ollama usage (80.0%) passed the 70% cap", report)
+        self.assertIn("Brake", "\n".join(self.logs))
+
+    def test_a_pause_does_not_count_toward_the_brake(self):
+        self.write_config(brake=1)
+        os.environ["FAKE_ENGINE_MODES"] = "LAG-1:quota"
+        clock = SleepClock(datetime(2026, 12, 13, 0, 1))
+        quota = FakeQuota(session=[0.0, 0.0, 100.0],
+                          reset=datetime(2026, 12, 13, 0, 11), weekly=40.0)
+        night = self.make_night([ticket("LAG-1"), ticket("LAG-2")], clock, quota=quota)
+        self.assertEqual(night.run(), 0)
+        self.assertEqual(self.engine_starts(), ["LAG-1", "LAG-1", "LAG-2"])
+        self.assertFalse(any(line.startswith("Brake:") for line in self.logs))
+
+    def test_the_next_night_resumes_the_ticket_that_paused_at_0600(self):
+        self.write_config(time_cap=120, min_start=0, end="00:01:02")
+        os.environ["FAKE_ENGINE_MODE"] = "slow"
+        first = self.make_night([ticket("LAG-1")],
+                                FixedClock(datetime(2026, 12, 13, 0, 1)),
+                                quota=FakeQuota(weekly=40.0))
+        self.assertEqual(first.run(), 0)
+        self.assertTrue(any(nightly.PAUSE_MARKER in body
+                            for body in self.comments_on("LAG-1")))
+        linear = self.linear
+
+        self.write_config(time_cap=90, min_start=45, end="06:00")
+        os.environ.pop("FAKE_ENGINE_MODE", None)
+        before = len([line for line in self.engine_lines()
+                      if line.startswith("start LAG-1")])
+        second = self.make_night([ticket("LAG-1")],
+                                 AdvancingClock(datetime(2026, 12, 14, 0, 1)),
+                                 quota=FakeQuota(weekly=40.0), linear=linear)
+        self.assertEqual(second.run(), 0)
+        self.assertTrue(any("resumed from a Pause" in line for line in self.logs))
+        after = len([line for line in self.engine_lines()
+                     if line.startswith("start LAG-1")])
+        self.assertEqual(after, before + 1)
+        self.assertEqual(len(self.pr_creates()), 1)
+
+    def test_a_pause_breaks_the_stopped_in_a_row_streak(self):
+        self.write_config(brake=2)
+        os.environ["FAKE_ENGINE_MODES"] = "LAG-1:notest,LAG-2:quota,LAG-3:notest"
+        clock = SleepClock(datetime(2026, 12, 13, 0, 1))
+        quota = FakeQuota(session=[0.0, 0.0, 100.0],
+                          reset=datetime(2026, 12, 13, 0, 11), weekly=40.0)
+        tickets = [ticket(f"LAG-{n}") for n in range(1, 6)]
+        night = self.make_night(tickets, clock, quota=quota)
+        self.assertEqual(night.run(), 0)
+        self.assertEqual(self.engine_starts(),
+                         ["LAG-1", "LAG-2", "LAG-2", "LAG-3", "LAG-4", "LAG-5"])
+
+    def test_a_finished_engine_after_0600_pauses_before_pushing(self):
+        self.write_config(time_cap=90, min_start=0, end="00:31")
+        night = self.make_night(
+            [ticket("LAG-1")],
+            AdvancingClock(datetime(2026, 12, 13, 0, 1), timedelta(minutes=10)))
+        self.assertEqual(night.run(), 0)
+        self.assertEqual(self.pr_creates(), [])
+        self.assertTrue(any(b.startswith("nightly/lag-1-")
+                            for b in self.origin_branches()))
+        pauses = [body for body in self.comments_on("LAG-1")
+                  if nightly.PAUSE_MARKER in body]
+        self.assertEqual(len(pauses), 1)
+        self.assertIn("before shipping", pauses[0])
+
+    def test_a_rate_limit_with_quota_left_stops_instead_of_pausing(self):
+        os.environ["FAKE_ENGINE_MODE"] = "quota"
+        quota = FakeQuota(session=[50.0], weekly=40.0)
+        night = self.make_night([ticket("LAG-1")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)),
+                                quota=quota)
+        self.assertEqual(night.run(), 0)
+        self.assertFalse(any(nightly.PAUSE_MARKER in body
+                             for body in self.comments_on("LAG-1")))
+        self.assertTrue(any("rate-limit error while quota remains" in line
+                            for line in self.logs))
+        updates = [write for write in self.linear.writes if write[0] == "update"]
+        self.assertEqual(updates[0][2], "st-todo")
+        self.assertIn("lbl-human", updates[0][3])
+
+    def test_a_pause_whose_branch_is_gone_starts_fresh(self):
+        linear = FakeLinear([ticket("LAG-1")])
+        linear.comment_bodies["LAG-1"] = [
+            nightly.PAUSE_MARKER + "\nBranch: nightly/lag-1-gone\n"
+            "Stopped at: abc123 feat\nResets at: unknown"]
+        night = self.make_night([ticket("LAG-1")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)),
+                                linear=linear)
+        self.assertEqual(night.run(), 0)
+        self.assertFalse(any(line.startswith("handoff LAG-1")
+                             for line in self.engine_lines()))
+        updates = [write for write in self.linear.writes if write[0] == "update"]
+        self.assertFalse(any(write[3] and "lbl-human" in write[3]
+                             for write in updates))
+        self.assertEqual(len(self.pr_creates()), 1)
+
+    def test_a_stopped_attempt_reuses_an_existing_pr(self):
+        os.environ["FAKE_GH_EXISTING"] = "https://github.com/x/demo/pull/77"
+        os.environ["FAKE_ENGINE_MODE"] = "notest"
+        night = self.make_night([ticket("LAG-1")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+        self.assertEqual(self.pr_creates(), [])
+        bodies = self.comments_on("LAG-1")
+        self.assertTrue(any("pull/77" in body for body in bodies))
+        self.assertFalse(any("No change was pushed" in body for body in bodies))
+
+    def test_an_existing_pr_is_reused_instead_of_opened_twice(self):
+        os.environ["FAKE_GH_EXISTING"] = "https://github.com/x/demo/pull/99"
+        night = self.make_night([ticket("LAG-1")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+        self.assertEqual(self.pr_creates(), [])
+        shipped = [body for body in self.comments_on("LAG-1")
+                   if nightly.SHIPPED_MARKER in body]
+        self.assertIn("pull/99", shipped[0])
+        self.assertIn("pull/99", self.project_updates()[0][1])
+
+
+class SplitTest(NightCase):
+    def test_a_size_refused_ticket_is_split_and_the_children_ship(self):
+        self.write_registry(limit=10)
+        os.environ["FAKE_ENGINE_MODES"] = "LAG-1:bigpr"
+        night = self.make_night([ticket("LAG-1", "Big one")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+
+        self.assertEqual(self.linear.created, ["LAG-100", "LAG-101"])
+        creates = [write for write in self.linear.writes if write[0] == "create"]
+        inputs = creates[0][2]
+        self.assertEqual(inputs["parentId"], "LAG-1")
+        self.assertEqual(inputs["projectId"], "proj-abc")
+        self.assertEqual(inputs["priority"], 2)
+        self.assertEqual(inputs["labelIds"], ["lbl-ready"])
+        self.assertIn("What it delivers:", inputs["description"])
+
+        self.assertEqual(self.engine_starts(), ["LAG-1", "LAG-100", "LAG-101"])
+        heads = [call[call.index("--head") + 1] for call in self.pr_creates()]
+        self.assertTrue(heads[0].startswith("nightly/lag-100-"))
+        self.assertTrue(heads[1].startswith("nightly/lag-101-"))
+        listing = [body for body in self.comments_on("LAG-1")
+                   if "split this Ticket into Sub-tickets" in body]
+        self.assertEqual(len(listing), 1)
+        self.assertIn("LAG-100", listing[0])
+        self.assertIn("LAG-101", listing[0])
+
+        done = [write for write in self.linear.writes
+                if write[0] == "update" and write[1] == "LAG-1" and write[2] == "st-done"]
+        self.assertEqual(len(done), 1)
+        report = self.project_updates()[0][1]
+        self.assertIn("**Split (1)**", report)
+        self.assertIn("**Shipped (2)**", report)
+
+    def test_sub_tickets_are_worked_before_other_tickets(self):
+        self.write_registry(limit=10)
+        os.environ["FAKE_ENGINE_MODES"] = "LAG-1:bigpr"
+        tickets = [ticket("LAG-1", "Big one", created="2026-11-01T00:00:00Z"),
+                   ticket("LAG-2", "Later", created="2026-12-01T00:00:00Z")]
+        night = self.make_night(tickets, AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+        self.assertEqual(self.engine_starts(),
+                         ["LAG-1", "LAG-100", "LAG-101", "LAG-2"])
+
+    def test_a_split_asking_for_more_than_the_limit_is_refused(self):
+        os.environ["FAKE_ENGINE_MODE"] = "split"
+        os.environ["FAKE_SPLIT_JSON"] = json.dumps({"sub_tickets": [
+            {"title": f"Slice {n}", "delivers": "a thing"} for n in range(6)]})
+        night = self.make_night([ticket("LAG-1")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+
+        self.assertEqual(self.linear.created, [])
+        self.assertTrue(any("asked for 6 Sub-tickets (limit 5)" in body
+                            for body in self.comments_on("LAG-1")))
+        updates = [write for write in self.linear.writes if write[0] == "update"]
+        self.assertEqual(updates[0][2], "st-todo")
+        self.assertIn("lbl-human", updates[0][3])
+
+    def test_the_maximum_number_of_sub_tickets_is_config(self):
+        self.write_config(max_subs=2)
+        os.environ["FAKE_ENGINE_MODE"] = "split"
+        os.environ["FAKE_SPLIT_JSON"] = json.dumps({"sub_tickets": [
+            {"title": f"Slice {n}", "delivers": "a thing"} for n in range(3)]})
+        night = self.make_night([ticket("LAG-1")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+        self.assertEqual(self.linear.created, [])
+        self.assertTrue(any("asked for 3 Sub-tickets (limit 2)" in body
+                            for body in self.comments_on("LAG-1")))
+
+    def test_a_sub_ticket_is_never_split_again(self):
+        self.write_registry(limit=10)
+        os.environ["FAKE_ENGINE_MODE"] = "bigpr"
+        sub = ticket("LAG-10", "A slice",
+                     parent={"id": "LAG-1", "identifier": "LAG-1"})
+        night = self.make_night([sub], AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+
+        self.assertEqual(self.linear.created, [])
+        self.assertTrue(any("cannot be split again" in body
+                            for body in self.comments_on("LAG-10")))
+        self.assertFalse(any(line.startswith("split LAG-10")
+                             for line in self.engine_lines()))
+
+    def test_a_split_parent_is_never_worked_again_and_closes_when_done(self):
+        parent = ticket("LAG-1", "Big", children_done=("LAG-2", "LAG-3"))
+        child1 = ticket("LAG-2", parent={"id": "LAG-1", "identifier": "LAG-1"},
+                        state="completed")
+        child2 = ticket("LAG-3", parent={"id": "LAG-1", "identifier": "LAG-1"},
+                        state="completed")
+        linear = FakeLinear([parent, child1, child2])
+        linear.comment_bodies["LAG-1"] = [
+            nightly.SPLIT_MARKER + "\nNightly split this Ticket into Sub-tickets."]
+        night = self.make_night([parent, child1, child2],
+                                FixedClock(datetime(2026, 12, 13, 0, 1)),
+                                linear=linear)
+        self.assertEqual(night.run(), 0)
+        self.assertFalse(self.engine_log.exists())
+        self.assertTrue(any("already split" in line for line in self.logs))
+        done = [write for write in self.linear.writes
+                if write[0] == "update" and write[1] == "LAG-1" and write[2] == "st-done"]
+        self.assertEqual(len(done), 1)
+        self.assertTrue(any(nightly.PARENT_CLOSED_MARKER in body
+                            for body in self.comments_on("LAG-1")))
+
+    def test_the_model_can_ask_for_a_split_when_the_plan_will_not_fit(self):
+        os.environ["FAKE_ENGINE_MODE"] = "split"
+        night = self.make_night([ticket("LAG-1")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+        self.assertEqual(self.linear.created, ["LAG-100", "LAG-101"])
+
+
+class NightReportTest(NightCase):
+    def test_a_mixed_night_posts_one_project_update(self):
+        os.environ["FAKE_ENGINE_MODES"] = "LAG-2:notest"
+        tickets = [ticket("LAG-1", "Ships"), ticket("LAG-2", "Stops"),
+                   ticket("LAG-3", "Waits", blocked_by=("LAG-9",))]
+        night = self.make_night(tickets, AdvancingClock(datetime(2026, 12, 13, 0, 1)),
+                                quota=FakeQuota(weekly=40.0))
+        self.assertEqual(night.run(), 0)
+        updates = self.project_updates()
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(updates[0][0], "proj-nightly")
+        body = updates[0][1]
+        self.assertIn("**Shipped (1)**", body)
+        self.assertIn("[LAG-1]", body)
+        self.assertIn("pull/1", body)
+        self.assertIn("**Stopped (1)**", body)
+        self.assertIn("no test file changed", body)
+        self.assertIn("**Skipped (1)**", body)
+        self.assertIn("blocked by LAG-9", body)
+        self.assertIn("Weekly quota used: 60.0%", body)
+        self.assertIn("Runs: 1 (2 Attempts). Quota waits: 0.", body)
+
+    def test_the_brake_ending_is_named_in_the_report(self):
+        self.write_config(brake=1)
+        os.environ["FAKE_ENGINE_MODE"] = "notest"
+        night = self.make_night([ticket("LAG-1")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 1)
+        body = self.project_updates()[0][1]
+        self.assertIn("the Brake (1 Stopped Attempts in a row)", body)
+
+    def test_an_empty_night_posts_a_one_line_report(self):
+        night = self.make_night([], FixedClock(datetime(2026, 12, 13, 0, 1)),
+                                quota=FakeQuota(weekly=40.0))
+        self.assertEqual(night.run(), 0)
+        body = self.project_updates()[0][1]
+        self.assertTrue(body.startswith("Nightly 2026-12-13:"))
+        self.assertIn("the queue was empty", body)
+        self.assertNotIn("**Shipped", body)
+
+    def test_the_report_reads_weekly_usage_after_the_last_attempt(self):
+        night = self.make_night([ticket("LAG-1")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)),
+                                quota=FakeQuota(weekly=[40.0, 30.0]))
+        self.assertEqual(night.run(), 0)
+        self.assertIn("Weekly quota used: 70.0%", self.project_updates()[0][1])
+
+    def test_a_night_where_every_ticket_is_skipped_says_no_ready_ticket(self):
+        night = self.make_night([ticket("LAG-1", blocked_by=("LAG-9",))],
+                                FixedClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+        body = self.project_updates()[0][1]
+        self.assertIn("no ready Ticket left", body)
+        self.assertNotIn("the queue was empty", body)
+
+    def test_dry_run_prints_the_report_instead_of_posting_it(self):
+        night = self.make_night([ticket("LAG-1")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)),
+                                dry_run=True, quota=FakeQuota(weekly=40.0))
+        self.assertEqual(night.run(), 0)
+        self.assertEqual(self.project_updates(), [])
+        text = "\n".join(self.logs)
+        self.assertIn("Night report (dry run, not posted)", text)
+        self.assertIn("**Dry run (1)**", text)
+        self.assertIn("LAG-1", text)
 
 
 if __name__ == "__main__":

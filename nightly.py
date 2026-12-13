@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
-"""Nightly v2 (M2) - work ready Linear Tickets overnight, one at a time, to a green PR.
+"""Nightly v2 (M4) - work ready Linear Tickets overnight, resume Pauses, split big
+Tickets, and leave one Night report in the morning.
 
 Flow:
   bin/start.sh -> one Rex session `nightly-MMDD` -> this supervisor
   -> before every Attempt asks Linear for the best ready Ticket (no local queue)
-  -> ranks by Tier, then Linear priority, then age
+  -> ranks Paused Tickets first, then Tier, then Linear priority, then age
   -> routes it through the shared Registry (Heim/agents/repos.toml)
-  -> makes a fresh Work copy from origin/main on a new branch
+  -> makes a fresh Work copy from origin/main on a new branch (or the Paused branch)
   -> runs Claude Code headless on Ollama with shared Guides and a deny list
+  -> quota out or the end of the Night Pauses: branch pushed, Pause comment, no PR
+  -> a Ticket too big for one PR is split into at most 5 Sub-tickets
   -> Gates: commits, per-commit size, protected paths, PR size, a test change
   -> pushes the branch, opens a PR (draft when Stopped), waits for green CI
-  -> Stopped writes `ready-for-human`, Todo and a comment; 3 in a row end the Night.
+  -> Stopped writes `ready-for-human`, Todo and a comment; 3 in a row end the Night
+  -> the Night ends early when weekly Ollama usage passes the cap
+  -> one Night report (a project update on Linear) says what happened.
 
 Standard library only (Python 3.11+ for tomllib).
 Secrets: ~/.secrets/nightly.env - never in this folder.
@@ -53,6 +58,17 @@ SOFT_COMMIT_LINES = 100                  # listed in the PR body
 HARD_COMMIT_LINES = 200                  # Stops the Attempt
 DEFAULT_MAX_LINES = 300                  # PR limit
 REPO_MISSING_MARKER = "<!-- nightly:missing-repo -->"
+PAUSE_MARKER = "<!-- nightly:paused -->"
+SHIPPED_MARKER = "<!-- nightly:shipped -->"
+SPLIT_MARKER = "<!-- nightly:split -->"
+PARENT_CLOSED_MARKER = "<!-- nightly:parent-closed -->"
+SPLIT_SIGNAL = "NIGHTLY_SPLIT:"
+DEFAULT_BALANCE_URL = "http://localhost:11434/api/balance"
+QUOTA_OUT = re.compile(
+    r"(?:^|\D)429(?:\D|$)|too many requests|usage limit|quota exceeded|"
+    r"rate limit|insufficient credit|out of credits", re.I)
+PAUSE_BRANCH = re.compile(r"^Branch:\s*(nightly/\S+)", re.M)
+PAUSE_RESETS = re.compile(r"^Resets at:\s*(\S+)", re.M)
 
 LOCK_FILES = {"package-lock.json", "pnpm-lock.yaml", "yarn.lock", "npm-shrinkwrap.json",
               "go.sum", "cargo.lock", "uv.lock", "poetry.lock", "pipfile.lock",
@@ -74,7 +90,8 @@ NIGHTLY_RULES = """## Nightly rules
 - Never resolve a merge conflict. Stop and leave it to Nightly.
 - Leave the work copy clean: every change committed.
 - Never run git push or gh, and never fetch from the web. Nightly ships the branch itself.
-- Never change a protected path. Gates check this outside your reach."""
+- Never change a protected path. Gates check this outside your reach.
+- If the work will not fit in one PR, stop before starting and say NIGHTLY_SPLIT: <why>."""
 
 _log_file = None
 
@@ -306,6 +323,23 @@ def state_type(issue):
     return ((issue.get("state") or {}).get("type") or "").lower()
 
 
+def parse_pause(bodies):
+    """The newest Pause comment as {comment, branch, resets, stopped}; None when none."""
+    for body in reversed(list(bodies or [])):
+        if PAUSE_MARKER not in body:
+            continue
+        branch = PAUSE_BRANCH.search(body)
+        resets = PAUSE_RESETS.search(body)
+        stopped = re.search(r"^Stopped at:\s*(.+)$", body, re.M)
+        return {
+            "comment": body,
+            "branch": branch.group(1) if branch else "",
+            "resets": resets.group(1) if resets else "",
+            "stopped": stopped.group(1).strip() if stopped else "",
+        }
+    return None
+
+
 class Linear:
     def __init__(self, api_key, api_url=LINEAR_API):
         self.api_key = api_key
@@ -322,10 +356,11 @@ class Linear:
                 state { type name }
                 labels { nodes { id name } }
                 project {
-                  slugId name
+                  id slugId name
                   status { type name }
                   initiatives(first: 20) { nodes { id name } }
                 }
+                parent { id identifier }
                 delegate { id name }
                 children(first: 20) { nodes { identifier state { type } } }
                 inverseRelations(first: 20) {
@@ -369,7 +404,7 @@ class Linear:
 
     def comments(self, issue_id):
         query = """query($id: String!) {
-          issue(id: $id) { comments(first: 100) { nodes { body } } }
+          issue(id: $id) { comments(last: 100) { nodes { body } } }
         }"""
         data = self._query(query, {"id": issue_id})
         nodes = (((data.get("data") or {}).get("issue") or {}).get("comments") or {}).get("nodes") or []
@@ -387,6 +422,7 @@ class Linear:
         """Label and state ids for one team, by name. Read once per Night."""
         query = """query($team: String!) {
           team(id: $team) {
+            id
             labels(first: 100) { nodes { id name } }
             states(first: 100) { nodes { id name } }
           }
@@ -397,7 +433,7 @@ class Linear:
                   ((team_data.get("labels") or {}).get("nodes") or [])}
         states = {node.get("name"): node.get("id") for node in
                   ((team_data.get("states") or {}).get("nodes") or [])}
-        return {"labels": labels, "states": states}
+        return {"id": team_data.get("id"), "labels": labels, "states": states}
 
     def update_issue(self, issue_id, state_id=None, label_ids=None):
         inputs = {}
@@ -413,6 +449,122 @@ class Linear:
         data = self._query(query, {"id": issue_id, "input": inputs})
         if not ((data.get("data") or {}).get("issueUpdate") or {}).get("success"):
             raise SetupError(f"Linear refused the update of {issue_id}")
+
+    def sub_issues(self, parent_id):
+        """A parent Ticket's children with the states and comments needed by the Gates."""
+        query = """query($id: String!) {
+          issue(id: $id) {
+            children(first: 50) {
+              nodes {
+                id identifier
+                state { type name }
+                comments(last: 100) { nodes { body } }
+              }
+            }
+          }
+        }"""
+        data = self._query(query, {"id": parent_id})
+        issue = (data.get("data") or {}).get("issue") or {}
+        return ((issue.get("children") or {}).get("nodes") or [])
+
+    def create_issue(self, inputs):
+        """Create one Sub-ticket; return its identifier, or raise SetupError."""
+        query = """mutation($input: IssueCreateInput!) {
+          issueCreate(input: $input) { success issue { id identifier } }
+        }"""
+        data = self._query(query, {"input": inputs})
+        result = (data.get("data") or {}).get("issueCreate") or {}
+        if not result.get("success"):
+            raise SetupError("Linear refused to create a Sub-ticket")
+        return (result.get("issue") or {}).get("identifier", "")
+
+    def project_update(self, project_id, body):
+        query = """mutation($input: ProjectUpdateCreateInput!) {
+          projectUpdateCreate(input: $input) { success }
+        }"""
+        data = self._query(query, {"input": {"projectId": project_id, "body": body}})
+        if not ((data.get("data") or {}).get("projectUpdateCreate") or {}).get("success"):
+            raise SetupError("Linear refused the Night report")
+
+
+# ---------- Quota: Ollama's balance endpoint ----------
+
+def parse_iso(value):
+    """An ISO timestamp as a naive local datetime; None when absent or malformed."""
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone().replace(tzinfo=None)
+    return parsed
+
+
+class Quota:
+    """Session and weekly Ollama usage, from /api/balance.
+
+    The local Ollama server proxies the authenticated request, so no key is needed on
+    the Mac mini. When a key is configured it is sent as a Bearer token.
+    """
+
+    def __init__(self, cfg=None, env=None, fetch=None):
+        cfg = cfg or {}
+        env = env or {}
+        self.url = cfg.get("url") or DEFAULT_BALANCE_URL
+        self.weekly_cap_pct = float(cfg.get("weekly_cap_pct", 70))
+        self.retry_seconds = int(float(cfg.get("retry_minutes", 10)) * 60)
+        self.api_key = setting(env, "OLLAMA_API_KEY", "")
+        self._fetch = fetch or self._http
+        self._data = None
+
+    def _http(self):
+        request = urllib.request.Request(self.url)
+        if self.api_key:
+            request.add_header("Authorization", f"Bearer {self.api_key}")
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                return json.loads(response.read().decode() or "{}")
+        except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError):
+            return None
+
+    def refresh(self):
+        data = self._fetch()
+        self._data = data if isinstance(data, dict) else None
+        return self._data
+
+    def _data_or_refresh(self):
+        if self._data is None:
+            self.refresh()
+        return self._data or {}
+
+    def _limit(self, name):
+        included = self._data_or_refresh().get("included") or {}
+        return included.get(name) or {}
+
+    def session_remaining(self):
+        value = self._limit("session").get("remaining_percent")
+        return float(value) if isinstance(value, (int, float)) else None
+
+    def session_reset(self):
+        return parse_iso(self._limit("session").get("resets_at"))
+
+    def weekly_remaining(self):
+        value = self._limit("weekly").get("remaining_percent")
+        return float(value) if isinstance(value, (int, float)) else None
+
+    def weekly_used(self):
+        remaining = self.weekly_remaining()
+        return None if remaining is None else round(100.0 - remaining, 2)
+
+    def session_exhausted(self):
+        remaining = self.session_remaining()
+        return remaining is not None and remaining <= 0
+
+    def over_weekly_cap(self):
+        used = self.weekly_used()
+        return used is not None and used > self.weekly_cap_pct
 
 
 @dataclass
@@ -437,6 +589,18 @@ class Ticket:
     @property
     def priority(self):
         return self.issue.get("priority") or 0
+
+    @property
+    def paused(self):
+        return bool(self.issue.get("_pause"))
+
+    @property
+    def pause(self):
+        return self.issue.get("_pause") or {}
+
+    @property
+    def parent(self):
+        return self.issue.get("parent") or {}
 
 
 class Queue:
@@ -465,8 +629,12 @@ class Queue:
             return 3 if status in CLOSED_PROJECT_STATES else 2
         return 4
 
-    def collect(self, issue_filter=None):
-        """Return (ranked Tickets, skipped (issue, reason, unroutable))."""
+    def collect(self, issue_filter=None, prefer_parents=None):
+        """Return (ranked Tickets, skipped (issue, reason, unroutable)).
+
+        Paused Tickets are first; children of a Ticket split this Night come next.
+        """
+        prefer_parents = set(prefer_parents or ())
         issues = self.linear.issues(self.team)
         if issue_filter:
             issues = [i for i in issues if i.get("identifier") == issue_filter]
@@ -483,8 +651,25 @@ class Queue:
             if refusal:
                 skipped.append((issue, refusal, True))
                 continue
+            bodies = self.linear.comments(issue["id"])
+            if any(SHIPPED_MARKER in body for body in bodies):
+                skipped.append((issue, "already shipped; the PR waits for merge", False))
+                continue
+            if any(SPLIT_MARKER in body for body in bodies):
+                issue["_comments"] = bodies
+                issue["_split_parent"] = True
+                skipped.append((issue, "already split; its Sub-tickets own the work",
+                                False))
+                continue
+            issue["_comments"] = bodies
+            issue["_pause"] = parse_pause(bodies)
+            parent = (issue.get("parent") or {}).get("identifier")
+            issue["_prefer"] = bool(parent and parent in prefer_parents)
             ranked.append(Ticket(issue, repo, entry, self.tier(issue)))
-        ranked.sort(key=lambda t: (t.tier, t.priority if t.priority else 5,
+        # Paused first, then the children of a Ticket split this Night, then the rest
+        # (ADR 0002: the marker is the only Pause state).
+        ranked.sort(key=lambda t: (0 if t.paused else (1 if t.issue.get("_prefer") else 2),
+                                   t.tier, t.priority if t.priority else 5,
                                    t.issue.get("createdAt") or "", t.identifier))
         return ranked, skipped
 
@@ -521,8 +706,9 @@ def pick_only(queue, issue_filter=None, out=print):
     out(f"Queue ({len(ranked)}):")
     for number, ticket in enumerate(ranked, 1):
         priority = ticket.issue.get("priority") or "none"
+        paused = "  PAUSED" if ticket.paused else ""
         out(f"  {number}. {ticket.identifier}  Tier {ticket.tier}  {ticket.repo}  "
-            f"priority {priority}  {ticket.title}")
+            f"priority {priority}{paused}  {ticket.title}")
     if not ranked:
         out("  (none)")
     out(f"Skipped ({len(skipped)}):")
@@ -580,11 +766,46 @@ def make_work_copy(ticket, work_root, clock=datetime.now):
     return WorkCopy(src=src, path=dest, branch=branch)
 
 
+def make_resume_work_copy(ticket, branch, work_root, clock=datetime.now):
+    """A work copy on a Paused Ticket's pushed branch, for the Handoff (ADR 0008)."""
+    src = Path(ticket.entry.get("path") or "").expanduser()
+    if not (src / ".git").exists():
+        raise AttemptError(f"repo {ticket.repo} is not a git checkout at {src}")
+    if not branch:
+        raise AttemptError("the Pause comment names no branch")
+    code, out = git(["fetch", "origin", branch], src, timeout=180)
+    if code != 0:
+        raise AttemptError(f"git fetch failed in {src}: {clip(out, 500)}")
+    if git(["rev-parse", "--verify", "--quiet", f"origin/{branch}"], src)[0] != 0:
+        raise AttemptError(f"branch {branch} is not on origin")
+    # The Paused attempt's work copy is stale; drop it so the branch can be checked out.
+    code, listing = git(["worktree", "list", "--porcelain"], src)
+    if code == 0:
+        for block in listing.split("\n\n"):
+            fields = block.splitlines()
+            path = next((line[9:] for line in fields if line.startswith("worktree ")), "")
+            ref = next((line[7:] for line in fields if line.startswith("branch ")), "")
+            if path and ref == f"refs/heads/{branch}" and Path(path) != src:
+                git(["worktree", "remove", "--force", path], src)
+    root = Path(work_root).expanduser()
+    root.mkdir(parents=True, exist_ok=True)
+    stamp = clock().strftime("%Y%m%d-%H%M%S")
+    dest = root / f"{ticket.identifier.lower()}-resume-{stamp}-{os.getpid()}"
+    n = 2
+    while dest.exists():
+        dest = root / f"{ticket.identifier.lower()}-resume-{stamp}-{os.getpid()}-{n}"
+        n += 1
+    code, out = git(["worktree", "add", "-B", branch, str(dest), f"origin/{branch}"], src)
+    if code != 0:
+        raise AttemptError(f"could not make the resume work copy: {clip(out, 800)}")
+    return WorkCopy(src=src, path=dest, branch=branch, base=f"origin/{branch}")
+
+
 # ---------- Engine: Claude Code headless on Ollama ----------
 
 @dataclass
 class EngineResult:
-    status: str          # finished | quota-out | timed-out | turn-cap | error
+    status: str          # finished | quota-out | timed-out | turn-cap | error | night-end
     output: str = ""
 
 
@@ -612,8 +833,9 @@ class Engine:
         argv[index:index] = extra
         return argv + [prompt]
 
-    def run(self, prompt, worktree, system_extra="", settings_path=""):
+    def run(self, prompt, worktree, system_extra="", settings_path="", timeout=None):
         argv = self.build_argv(prompt, system_extra, settings_path)
+        limit = int(timeout or self.timeout)
         log("engine: " + " ".join(shlex.quote(a) for a in argv[:-1]) +
             f" <prompt {len(prompt)} chars>")
         try:
@@ -623,7 +845,7 @@ class Engine:
         except OSError as e:
             return EngineResult("error", f"engine command could not start: {e}")
         try:
-            out, _ = proc.communicate(timeout=self.timeout)
+            out, _ = proc.communicate(timeout=limit)
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -633,6 +855,8 @@ class Engine:
             return EngineResult("timed-out", clip(out, 20000))
         if proc.returncode != 0 and re.search(r"reached max turns|max turns", out, re.I):
             return EngineResult("turn-cap", clip(out, 20000))
+        if proc.returncode != 0 and QUOTA_OUT.search(out):
+            return EngineResult("quota-out", clip(out, 20000))
         status = "finished" if proc.returncode == 0 else "error"
         return EngineResult(status, clip(out, 20000))
 
@@ -698,6 +922,7 @@ def repo_rules(worktree):
 
 def build_prompt(ticket):
     protected = ", ".join(ticket.entry.get("protected") or DEFAULT_PROTECTED)
+    limit = int(ticket.entry.get("max_changed_lines") or DEFAULT_MAX_LINES)
     return f"""You are Nightly, Alex's overnight developer. Work alone in this work copy and finish the Ticket with a clean, tested change.
 
 Ticket {ticket.identifier}: {ticket.title}
@@ -711,6 +936,8 @@ Rules:
 - Never change these protected paths: {protected}.
 - Never run git push, gh, or fetch from the network. Nightly ships the branch itself.
 - Leave the working tree clean: every change is committed.
+- If the work cannot fit in one PR of at most {limit} changed lines, do not start it:
+  reply with exactly `{SPLIT_SIGNAL} <the part that is too big>` and stop.
 - When the Ticket is done, stop. Do not merge, deploy or push.
 """
 
@@ -722,6 +949,49 @@ Fix the cause without touching protected paths. Keep the change small, run the r
 
 Output to work from:
 {clip(output, 12000)}"""
+
+
+def build_split_prompt(ticket, max_subtickets, reason):
+    limit = int(ticket.entry.get("max_changed_lines") or DEFAULT_MAX_LINES)
+    return f"""Split Ticket {ticket.identifier} into at most {max_subtickets} Sub-tickets.
+
+Ticket {ticket.identifier}: {ticket.title}
+
+{clip(ticket.description, 20000)}
+
+Why it must be split: {reason}
+
+Each Sub-ticket must deliver one specific, finished thing that can ship on its own in
+one PR of at most {limit} changed lines and pass the repo checks. Order them so the
+first does not depend on a later one. Never propose a Sub-ticket of a Sub-ticket.
+
+Reply with only JSON, no Markdown fence and no other text:
+{{"sub_tickets": [{{"title": "...", "delivers": "..."}}]}}"""
+
+
+def build_handoff_prompt(ticket, wc, pause):
+    """The Handoff: Ticket, branch, commit log, diff against main, Pause comment."""
+    return f"""You are Nightly, Alex's overnight developer. Resume this Paused Ticket in a new process.
+
+Ticket {ticket.identifier}: {ticket.title}
+
+{clip(ticket.description, 20000)}
+
+The Pause comment (why the previous process stopped):
+{clip(pause.get("comment", ""), 4000)}
+
+The branch {wc.branch} is checked out with the work so far. Do not start over.
+
+Commit log so far:
+{clip(commit_log(wc), 6000) or "(no commits yet)"}
+
+Diff against main so far:
+{clip(git(["diff", "origin/main...HEAD"], wc.path)[1], 16000) or "(no diff yet)"}
+
+Continue from this state. Write the failing test first where a test is missing, commit
+after every green step, keep each commit under 100 changed lines, and leave the tree
+clean. Never run git push or gh. When the Ticket is done, stop.
+"""
 
 
 # ---------- Gates ----------
@@ -856,6 +1126,13 @@ class GitHub:
             return PrResult(error=f"gh did not print a PR URL: {clip(out, 500)}")
         return PrResult(url=url)
 
+    def find_pr(self, wc, branch):
+        """An open PR for this branch, if a Paused Attempt already opened one."""
+        code, out = run(["gh", "pr", "view", branch, "--json", "url", "--jq", ".url"],
+                        wc.path, timeout=60)
+        url = out.strip().splitlines()[-1] if code == 0 and out.strip() else ""
+        return PrResult(url=url) if url.startswith("http") else PrResult()
+
     def wait_checks(self, wc, url):
         code, out = run(["gh", "pr", "checks", url, "--watch", "--fail-fast"],
                         wc.path, timeout=self.ci_timeout)
@@ -875,22 +1152,32 @@ class Tracker:
         self.dry_run = dry_run
         self.team = self.cfg.get("team", "LAG")
         self.human = self.cfg.get("human_label", "ready-for-human")
+        self.ready = self.cfg.get("ready_label", "ready-for-agent")
         self.todo = self.cfg.get("todo_state", "Todo")
+        self.done = self.cfg.get("done_state", "Done")
         self._labels = None
         self._states = None
+        self._team_id = None
 
     def meta(self):
         if self._labels is None:
             data = self.linear.team_meta(self.team)
             self._labels = data.get("labels") or {}
             self._states = data.get("states") or {}
+            self._team_id = data.get("id")
         return self._labels, self._states
 
     def comment(self, issue, body):
         if self.dry_run:
             return False
-        self.linear.create_comment(issue["id"], body)
-        return True
+        for attempt in range(2):        # one retry for a transient Linear 429/5xx
+            try:
+                self.linear.create_comment(issue["id"], body)
+                return True
+            except Exception:
+                if attempt == 1:
+                    raise
+        return False
 
     def comment_once(self, issue, marker, body):
         if any(marker in text for text in self.linear.comments(issue["id"])):
@@ -913,7 +1200,80 @@ class Tracker:
             body += "\n\nNo change was pushed."
         self.linear.update_issue(issue["id"], state_id=states.get(self.todo),
                                  label_ids=list(dict.fromkeys(current)))
-        self.linear.create_comment(issue["id"], body)
+        self.comment(issue, body)
+
+    def shipped(self, issue, pr_url):
+        """A Shipped marker comment. Until M3 ships merges, a green PR is the success."""
+        if self.dry_run:
+            return False
+        return self.comment(
+            issue, f"{SHIPPED_MARKER}\nNightly shipped this Ticket: {pr_url}")
+
+    def split(self, parent_issue, specs):
+        """Create Sub-tickets under a parent with its project, priority and ready label."""
+        labels, _states = self.meta()
+        project = parent_issue.get("project") or {}
+        ready_id = labels.get(self.ready)
+        repo_ids = [node.get("id") for node in
+                    ((parent_issue.get("labels") or {}).get("nodes") or [])
+                    if (node.get("name") or "").startswith(REPO_LABEL) and node.get("id")]
+        label_ids = ([ready_id] if ready_id else []) + repo_ids
+        created = []
+        for spec in specs:
+            title = str(spec.get("title") or "").strip()[:200]
+            delivers = str(spec.get("delivers") or "").strip()
+            if not title:
+                raise SetupError("a Sub-ticket has no title")
+            inputs = {
+                "teamId": self._team_id,
+                "title": title,
+                "description": f"What it delivers: {delivers}\n\nParent: {parent_issue.get('identifier', '')}",
+                "parentId": parent_issue["id"],
+                "priority": parent_issue.get("priority") or 0,
+            }
+            if project.get("id"):
+                inputs["projectId"] = project["id"]
+            if label_ids:
+                inputs["labelIds"] = label_ids
+            created.append(self.linear.create_issue(inputs))
+        return created
+
+    def close_parent(self, parent_issue):
+        """Move a parent to Done once every Sub-ticket is Shipped (or already Done)."""
+        if self.dry_run or not parent_issue.get("id"):
+            return False
+        if ((parent_issue.get("state") or {}).get("type") or "") in DONE_STATES:
+            return False
+        children = self.linear.sub_issues(parent_issue["id"])
+        if not children:
+            return False
+        for child in children:
+            done = ((child.get("state") or {}).get("type") or "") in DONE_STATES
+            bodies = [node.get("body") or "" for node in
+                      ((child.get("comments") or {}).get("nodes") or [])]
+            if not (done or any(SHIPPED_MARKER in body for body in bodies)):
+                return False
+        _labels, states = self.meta()
+        done_id = states.get(self.done)
+        if done_id:
+            self.linear.update_issue(parent_issue["id"], state_id=done_id)
+        names = ", ".join(child.get("identifier", "?") for child in children)
+        body = (f"{PARENT_CLOSED_MARKER}\nAll Sub-tickets shipped: {names}. "
+                "Nightly closed this Ticket.")
+        self.comment_once(parent_issue, PARENT_CLOSED_MARKER, body)
+        return True
+
+    def close_parent_if_done(self, child_issue):
+        parent = child_issue.get("parent") or {}
+        if not parent.get("id"):
+            return False
+        return self.close_parent({"id": parent["id"]})
+
+    def project_update(self, project_id, body):
+        if self.dry_run:
+            return False
+        self.linear.project_update(project_id, body)
+        return True
 
 
 def repo_missing_body(reason):
@@ -961,13 +1321,58 @@ class Outcome:
     reason: str = ""
     pr_url: str = ""
     branch: str = ""
+    title: str = ""
+    url: str = ""
+    pause_kind: str = ""
+    created: list = field(default_factory=list)
+
+
+def parse_split(output):
+    """The Sub-ticket list from a split reply; [] when it is not usable JSON."""
+    text = output or ""
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        return []
+    try:
+        data = json.loads(text[start:end + 1])
+    except ValueError:
+        return []
+    items = data.get("sub_tickets") or data.get("subTickets") or []
+    if not isinstance(items, list):
+        return []
+    specs = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        specs.append({"title": str(item.get("title") or "").strip(),
+                      "delivers": str(item.get("delivers")
+                                      or item.get("description") or "").strip()})
+    return [spec for spec in specs if spec["title"]]
+
+
+def pause_body(ticket, branch, stopped, resets_text, reason):
+    return f"""{PAUSE_MARKER}
+Nightly paused this Ticket: {reason}.
+
+Branch: {branch or 'none (nothing was pushed; the next Night starts fresh)'}
+Stopped at: {stopped or 'unknown'}
+Resets at: {resets_text}
+
+Nightly resumes this Ticket first after the reset, in a new process, from this branch,
+the commit log and the diff against main. No local state is kept."""
+
+
+def is_size_refusal(reason):
+    """Only the PR-size Gate splits a Ticket; the per-commit hard cap Stops it."""
+    return (reason or "").startswith("the PR has ") and "changed lines" in reason
 
 
 class Attempt:
-    """One Ticket end to end, in a fresh work copy. No merge in M2."""
+    """One Ticket end to end. Pauses on quota or the Night end; splits big Tickets."""
 
     def __init__(self, config, engine, gates, github, work_root, tracker=None,
-                 guides_dir=None, settings_path=None, dry_run=False, clock=datetime.now):
+                 guides_dir=None, settings_path=None, dry_run=False, clock=datetime.now,
+                 quota=None, end_at=None):
         self.config = config
         self.engine = engine
         self.gates = gates
@@ -976,14 +1381,64 @@ class Attempt:
         self.tracker = tracker
         self.dry_run = dry_run
         self.clock = clock
+        self.quota = quota
+        self.end_at = end_at
         self.gate_cfg = config.get("gates") or {}
         self.github_cfg = config.get("github") or {}
+        self.split_cfg = config.get("splitting") or {}
         self.guides_dir = guides_dir or guides_dir_for(config)
         self.settings_path = settings_path or claude_settings_path_for(config)
+
+    def outcome(self, ticket, kind, reason="", pr_url="", branch="",
+                pause_kind="", created=None):
+        return Outcome(ticket.identifier, kind, reason, pr_url, branch,
+                       ticket.title, ticket.issue.get("url", ""), pause_kind,
+                       list(created or []))
 
     def commits_ahead(self, wc):
         code, out = git(["rev-list", "--count", "origin/main..HEAD"], wc.path)
         return int(out.strip()) if code == 0 and out.strip().isdigit() else 0
+
+    def _night_over(self):
+        return self.end_at is not None and self.clock() >= self.end_at
+
+    def _call_engine(self, prompt, wc, system_extra):
+        """Run the engine; when the cut-off is the Night end, say so, not time cap."""
+        limit, night_limited = None, False
+        if self.end_at is not None:
+            seconds_left = (self.end_at - self.clock()).total_seconds()
+            if seconds_left < self.engine.timeout:
+                night_limited = True
+                limit = max(1, int(seconds_left))
+        result = self.engine.run(prompt, str(wc.path), system_extra,
+                                 str(self.settings_path), timeout=limit)
+        if result.status == "timed-out" and night_limited:
+            result.status = "night-end"
+        return result
+
+    def _failure(self, ticket, wc, result, note, pr_url=""):
+        if result.status == "quota-out":
+            if self.quota is not None:
+                self.quota.refresh()
+                remaining = self.quota.session_remaining()
+                if remaining is not None and remaining > 1.0:
+                    return self.stop(
+                        ticket, wc,
+                        f"{note}: a rate-limit error while quota remains "
+                        f"({remaining:.1f}%)", pr_url)
+            return self.pause(ticket, wc, f"{note}: the Ollama quota window ran out",
+                              "quota")
+        if result.status == "error" and self.quota is not None:
+            self.quota.refresh()
+            if self.quota.session_exhausted():
+                return self.pause(ticket, wc,
+                                  f"{note}: the Ollama quota window ran out", "quota")
+        if result.status == "night-end":
+            return self.pause(ticket, wc, f"{note}: the Night window ended", "night")
+        reason = {"timed-out": f"{note}: the Attempt hit its time cap",
+                  "turn-cap": f"{note}: the Attempt hit its turn cap"}.get(
+                      result.status, f"{note}: the engine ended as {result.status}")
+        return self.stop(ticket, wc, reason, pr_url)
 
     def stop(self, ticket, wc, reason, pr_url=""):
         """Stopped: keep the work (draft PR), then write the one Linear outcome."""
@@ -994,70 +1449,141 @@ class Attempt:
                 if code != 0:
                     reason += "; push failed: " + clip(out, 300)
                 else:
-                    title = f"Fixes {ticket.identifier}: {ticket.title}"[:140]
-                    body = pr_body(ticket, wc, "", draft_note=reason)
-                    made = self.github.create_pr(wc, title, body, draft=True)
-                    if made.url:
-                        pr = made.url
+                    existing = self.github.find_pr(wc, wc.branch)
+                    if existing.url:
+                        pr = existing.url
                     else:
-                        reason += "; draft PR failed: " + clip(made.error, 300)
+                        title = f"Fixes {ticket.identifier}: {ticket.title}"[:140]
+                        body = pr_body(ticket, wc, "", draft_note=reason)
+                        made = self.github.create_pr(wc, title, body, draft=True)
+                        if made.url:
+                            pr = made.url
+                        else:
+                            reason += "; draft PR failed: " + clip(made.error, 300)
         if self.tracker is not None:
-            self.tracker.stopped(ticket.issue, reason, pr)
+            try:
+                self.tracker.stopped(ticket.issue, reason, pr)
+            except Exception as e:      # a Linear hiccup must not end the Night
+                log(f"{ticket.identifier}: could not write the Stopped outcome: {e}")
         branch = wc.branch if wc is not None else ""
         log(f"{ticket.identifier}: stopped - {reason}" + (f" ({pr})" if pr else ""))
-        return Outcome(ticket.identifier, "stopped", reason, pr, branch)
+        return self.outcome(ticket, "stopped", reason, pr, branch)
 
-    def run(self, ticket):
-        try:
-            wc = make_work_copy(ticket, self.work_root, clock=self.clock)
-        except AttemptError as e:
-            return self.stop(ticket, None, str(e))
-        log(f"work copy: {wc.path} (branch {wc.branch})")
-        protected = ticket.entry.get("protected") or DEFAULT_PROTECTED
-        write_claude_settings(self.settings_path, protected)
-        setup = ticket.entry.get("setup")
-        if isinstance(setup, str) and setup.strip():
-            code, out = run([SHELL, "-lc", setup], wc.path, timeout=900,
-                            extra_env=checks_env(wc.path))
-            if code != 0:
-                log(f"{ticket.identifier}: repository setup failed\n{clip(out, 2000)}")
-                return self.stop(ticket, wc, "repository setup failed")
-        prompt = build_prompt(ticket)
-        rules = repo_rules(str(wc.path))
-        if rules:
-            prompt += f"\n\nRepo rules - follow them:\n{rules}"
-        system_extra = shared_system_prompt(self.guides_dir, str(wc.path))
-        result = self.engine.run(prompt, str(wc.path), system_extra,
-                                 str(self.settings_path))
+    def pause(self, ticket, wc, reason, pause_kind="quota"):
+        """Pause: push the branch, post the fixed marker, keep nothing local."""
+        branch = ""
+        stopped = ""
+        if not self.dry_run and wc is not None:
+            if self.commits_ahead(wc):
+                code, out = self.github.push(wc)
+                if code != 0:
+                    reason += "; push failed: " + clip(out, 300)
+                else:
+                    branch = wc.branch      # only a branch confirmed on origin is resumed
+                code, out = git(["log", "-1", "--format=%h %s"], wc.path)
+                stopped = out.strip() if code == 0 else ""
+            else:
+                stopped = "nothing committed yet"
+        resets = None
+        if self.quota is not None and pause_kind == "quota":
+            self.quota.refresh()
+            resets = self.quota.session_reset()
+        if pause_kind == "night":
+            resets_text = "not applicable; the next Night resumes it first"
+        elif resets is not None:
+            resets_text = resets.strftime("%Y-%m-%d %H:%M") + " (local)"
+        else:
+            minutes = int((self.quota.retry_seconds if self.quota else 600) / 60)
+            resets_text = f"unknown; retrying every {minutes} minutes"
+        if not self.dry_run and self.tracker is not None:
+            try:
+                self.tracker.comment(ticket.issue,
+                                     pause_body(ticket, branch, stopped,
+                                                resets_text, reason))
+            except Exception as e:  # the branch is pushed; a lost marker is recoverable
+                log(f"{ticket.identifier}: could not write the Pause comment: {e}")
+        log(f"{ticket.identifier}: paused ({reason})" + (f" on {branch}" if branch else ""))
+        return self.outcome(ticket, "paused", reason, branch=branch,
+                            pause_kind=pause_kind)
+
+    def _split(self, ticket, wc, reason, system_extra):
+        """Ask the model for a split and create the Sub-tickets under the parent."""
+        if ticket.parent:
+            return self.stop(ticket, wc,
+                             "a Sub-ticket is too big but cannot be split again")
+        max_subs = int(self.split_cfg.get("max_subtickets", 5))
+        log(f"{ticket.identifier}: splitting - {reason}")
+        result = self._call_engine(
+            build_split_prompt(ticket, max_subs, reason), wc, system_extra)
         if result.status != "finished":
-            reason = {"timed-out": "the Attempt hit its time cap",
-                      "turn-cap": "the Attempt hit its turn cap"}.get(
-                          result.status, f"the engine ended as {result.status}")
-            return self.stop(ticket, wc, reason)
+            return self._failure(ticket, wc, result, "the split")
+        specs = parse_split(result.output)
+        if not specs:
+            return self.stop(ticket, wc, "the split returned no usable Sub-tickets")
+        if len(specs) > max_subs:
+            return self.stop(
+                ticket, wc,
+                f"the split asked for {len(specs)} Sub-tickets (limit {max_subs})")
+        if self.dry_run:
+            return self.outcome(ticket, "dry-run",
+                                f"would split into {len(specs)} Sub-tickets",
+                                branch=wc.branch)
+        created = []
+        if self.tracker is not None:
+            try:
+                created = self.tracker.split(ticket.issue, specs)
+                listing = "\n".join(f"- {ident}: {spec['title']}"
+                                    for ident, spec in zip(created, specs))
+                self.tracker.comment(
+                    ticket.issue,
+                    f"{SPLIT_MARKER}\nNightly split this Ticket into Sub-tickets:\n"
+                    f"{listing}\n\nIt closes when they are all Shipped.")
+            except Exception as e:
+                log(f"{ticket.identifier}: the split write failed: {e}")
+                return self.outcome(ticket, "error",
+                                    f"the split write failed after "
+                                    f"{len(created)} Sub-tickets: {e}")
+        log(f"{ticket.identifier}: split into {', '.join(created) or 'Sub-tickets'}")
+        return self.outcome(ticket, "split", reason, branch=wc.branch, created=created)
+
+    def _after_engine(self, ticket, wc, result, system_extra):
+        if result.status != "finished":
+            return self._failure(ticket, wc, result, "the Attempt")
+        said = re.search(r"^NIGHTLY_SPLIT:\s*(.*)$", result.output or "", re.M)
+        if said:
+            why = said.group(1).strip() or "the plan will not fit"
+            return self._split(ticket, wc,
+                               "the model said the plan will not fit: " + clip(why, 200),
+                               system_extra)
         gate = self.gates.check(wc, ticket.entry)
         fix_rounds = int(self.gate_cfg.get("fix_rounds", 2))
         fixes = 0
         while not gate.ok and gate.reason == "checks failed" and fixes < fix_rounds:
             fixes += 1
             log(f"{ticket.identifier}: checks failed; fix round {fixes}/{fix_rounds}")
-            result = self.engine.run(
-                build_fix_prompt(ticket, "checks failed", gate.output), str(wc.path),
-                system_extra, str(self.settings_path))
+            result = self._call_engine(
+                build_fix_prompt(ticket, "checks failed", gate.output), wc, system_extra)
             if result.status != "finished":
-                return self.stop(ticket, wc,
-                                 f"the fix round ended as {result.status}")
+                return self._failure(ticket, wc, result, "the fix round")
             gate = self.gates.check(wc, ticket.entry)
+        if not gate.ok and is_size_refusal(gate.reason):
+            return self._split(ticket, wc, gate.reason, system_extra)
         if not gate.ok:
             return self.stop(ticket, wc, gate.reason)
         if self.dry_run:
-            return Outcome(ticket.identifier, "dry-run",
-                           "gates passed; nothing was pushed", branch=wc.branch)
+            return self.outcome(ticket, "dry-run",
+                                "gates passed; nothing was pushed", branch=wc.branch)
+        if self._night_over():
+            return self.pause(ticket, wc, "the Night window ended before shipping",
+                              "night")
         code, out = self.github.push(wc)
         if code != 0:
             return self.stop(ticket, wc, "push failed: " + clip(out, 500))
         title = f"Fixes {ticket.identifier}: {ticket.title}"[:140]
-        pr = self.github.create_pr(wc, title,
-                                   pr_body(ticket, wc, gate.output, gate.oversized))
+        pr = self.github.find_pr(wc, wc.branch)
+        if not pr.url:
+            pr = self.github.create_pr(wc, title,
+                                       pr_body(ticket, wc, gate.output, gate.oversized))
         if not pr.url:
             return self.stop(ticket, wc,
                              "PR creation failed: " + clip(pr.error, 500))
@@ -1072,37 +1598,94 @@ class Attempt:
                     return self.stop(ticket, wc,
                                      "CI failed: " + clip(ci_out, 800), pr.url)
                 log(f"{ticket.identifier}: CI failed; one fix round")
-                result = self.engine.run(
-                    build_fix_prompt(ticket, "CI failed", ci_out), str(wc.path),
-                    system_extra, str(self.settings_path))
+                result = self._call_engine(
+                    build_fix_prompt(ticket, "CI failed", ci_out), wc, system_extra)
                 if result.status != "finished":
-                    return self.stop(ticket, wc,
-                                     f"the CI fix round ended as {result.status}", pr.url)
+                    return self._failure(ticket, wc, result, "the CI fix round", pr.url)
                 gate = self.gates.check(wc, ticket.entry)
                 if not gate.ok:
                     return self.stop(ticket, wc, gate.reason, pr.url)
+                if self._night_over():
+                    return self.pause(
+                        ticket, wc, "the Night window ended before the CI fix push",
+                        "night")
                 code, out = self.github.push(wc)
                 if code != 0:
                     return self.stop(ticket, wc,
                                      "push failed: " + clip(out, 500), pr.url)
-        return Outcome(ticket.identifier, "green-pr", "", pr.url, wc.branch)
+        if self.tracker is not None:
+            try:
+                self.tracker.shipped(ticket.issue, pr.url)
+            except Exception as e:      # keep the Night going; the report still shows it
+                log(f"{ticket.identifier}: could not write the Shipped marker: {e}")
+            try:
+                self.tracker.close_parent_if_done(ticket.issue)
+            except Exception as e:     # a parent bookkeeping failure never unships
+                log(f"{ticket.identifier}: could not close the parent: {e}")
+        return self.outcome(ticket, "green-pr", "", pr.url, wc.branch)
+
+    def run(self, ticket):
+        pause = ticket.pause
+        resumed = False
+        try:
+            if ticket.paused and pause.get("branch"):
+                try:
+                    wc = make_resume_work_copy(ticket, pause["branch"], self.work_root,
+                                               clock=self.clock)
+                    resumed = True
+                except AttemptError as e:
+                    log(f"{ticket.identifier}: cannot resume from the Handoff "
+                        f"({e}); starting fresh from origin/main")
+            if not resumed:
+                wc = make_work_copy(ticket, self.work_root, clock=self.clock)
+        except AttemptError as e:
+            # A transient fetch/worktree problem is not the Ticket's fault: leave it
+            # ready for the next Night instead of writing ready-for-human.
+            log(f"{ticket.identifier}: could not prepare the work copy: {e}")
+            return self.outcome(ticket, "error",
+                                f"could not prepare the work copy: {e}")
+        log(f"work copy: {wc.path} (branch {wc.branch}"
+            + (", resumed from the Handoff)" if resumed else ")"))
+        protected = ticket.entry.get("protected") or DEFAULT_PROTECTED
+        write_claude_settings(self.settings_path, protected)
+        setup = ticket.entry.get("setup")
+        if isinstance(setup, str) and setup.strip():
+            code, out = run([SHELL, "-lc", setup], wc.path, timeout=900,
+                            extra_env=checks_env(wc.path))
+            if code != 0:
+                log(f"{ticket.identifier}: repository setup failed\n{clip(out, 2000)}")
+                return self.stop(ticket, wc, "repository setup failed")
+        prompt = build_handoff_prompt(ticket, wc, pause) if resumed else build_prompt(ticket)
+        rules = repo_rules(str(wc.path))
+        if rules:
+            prompt += f"\n\nRepo rules - follow them:\n{rules}"
+        system_extra = shared_system_prompt(self.guides_dir, str(wc.path))
+        result = self._call_engine(prompt, wc, system_extra)
+        return self._after_engine(ticket, wc, result, system_extra)
 
 
 # ---------- Night supervisor ----------
 
 def parse_hhmm(value, name):
     try:
-        hour, minute = str(value).split(":", 1)
-        return dtime(int(hour), int(minute))
+        parts = str(value).split(":")
+        if len(parts) == 2:
+            hour, minute = parts
+            return dtime(int(hour), int(minute))
+        if len(parts) == 3:
+            hour, minute, second = parts
+            return dtime(int(hour), int(minute), int(second))
+        raise ValueError(value)
     except (ValueError, AttributeError) as e:
         raise SetupError(f"night.{name} must be HH:MM, got {value!r}") from e
 
 
 class Night:
-    """The window, the 45-minute rule and the serial Attempt loop."""
+    """The window, the quota waits, the Brake, the serial Attempt loop and the report."""
 
     def __init__(self, config, queue, engine, gates, github, work_root, tracker=None,
-                 clock=datetime.now, dry_run=False, issue=None, log_fn=log):
+                 clock=datetime.now, dry_run=False, issue=None, log_fn=log,
+                 quota=None, sleep_fn=None):
         self.config = config
         self.queue = queue
         self.engine = engine
@@ -1114,9 +1697,135 @@ class Night:
         self.dry_run = dry_run
         self.issue = issue or None
         self.log = log_fn
+        self.quota = quota
+        self.sleep = sleep_fn or time.sleep
         self.attempted = set()
+        self.split_parents = set()
+        self.outcomes = []
+        self.skipped = {}
+        self.quota_waits = 0
+        self.end_reason = ""
         self.guides_dir = guides_dir_for(config)
         self.settings_path = claude_settings_path_for(config)
+        report_cfg = config.get("report") or {}
+        self.project_id = report_cfg.get("project_id", "")
+
+    def wait_for_quota(self, end_at):
+        """Sleep until the session resets; retry every config minutes when unknown."""
+        minutes = int((self.quota.retry_seconds if self.quota else 600) / 60)
+        while True:
+            if self.quota is not None:
+                self.quota.refresh()
+            now = self.clock()
+            if now >= end_at:
+                self.log("the Night window ended during the quota wait")
+                return
+            remaining = self.quota.session_remaining() if self.quota else None
+            if remaining is not None and remaining > 0:
+                self.log(f"quota reset: {remaining:.1f}% of the session remains")
+                return
+            reset = self.quota.session_reset() if self.quota else None
+            if reset is not None and reset > now:
+                wait_s = (reset - now).total_seconds()
+                why = f"until the reset at {reset:%H:%M}"
+            else:
+                wait_s = float(self.quota.retry_seconds if self.quota else 600)
+                why = f"and retry in {minutes} minutes"
+            wait_s = max(1.0, min(wait_s, (end_at - now).total_seconds()))
+            self.log(f"quota wait: sleeping {int(wait_s)}s {why}")
+            self.sleep(wait_s)
+
+    def _link(self, identifier, url="", title=""):
+        label = f"[{identifier}]({url})" if url else identifier
+        return f"{label}: {title}" if title else label
+
+    def report_lines(self):
+        date = self.clock().strftime("%Y-%m-%d")
+        if self.quota is not None:
+            self.quota.refresh()        # usage after the last Attempt, not before it
+        shipped = [o for o in self.outcomes if o.kind in ("green-pr", "shipped")]
+        stopped = [o for o in self.outcomes if o.kind == "stopped"]
+        errors = [o for o in self.outcomes if o.kind == "error"]
+        settled = {o.ticket for o in self.outcomes
+                   if o.kind in ("green-pr", "shipped", "stopped", "split",
+                                 "dry-run", "error")}
+        paused_by_ticket = {}
+        for o in self.outcomes:
+            if o.kind == "paused" and o.ticket not in settled:
+                paused_by_ticket[o.ticket] = o
+        paused = list(paused_by_ticket.values())
+        splits = [o for o in self.outcomes if o.kind == "split"]
+        dry = [o for o in self.outcomes if o.kind == "dry-run"]
+        used = self.quota.weekly_used() if self.quota else None
+        used_text = f"{used:.1f}%" if used is not None else "unknown"
+        why = self.end_reason or "the Night ended"
+        seen = {o.ticket for o in self.outcomes}
+        skipped = {ident: info for ident, info in self.skipped.items()
+                   if ident not in seen}
+        if not any((shipped, stopped, errors, paused, splits, dry)) and not skipped:
+            return [f"Nightly {date}: {why}. Weekly quota used: {used_text}."]
+        runs = 1 + self.quota_waits if self.outcomes else 0
+        lines = [
+            f"## Nightly {date}", "",
+            f"Night ended: {why}.",
+            f"Runs: {runs} ({len(self.outcomes)} Attempts). "
+            f"Quota waits: {self.quota_waits}. Weekly quota used: {used_text}.", "",
+        ]
+        if shipped:
+            lines.append(f"**Shipped ({len(shipped)})**")
+            for o in shipped:
+                pr = f" - [PR]({o.pr_url})" if o.pr_url else ""
+                lines.append(f"- {self._link(o.ticket, o.url, o.title)}{pr}")
+            lines.append("")
+        if stopped:
+            lines.append(f"**Stopped ({len(stopped)})**")
+            for o in stopped:
+                lines.append(f"- {self._link(o.ticket, o.url, o.title)} - {o.reason}")
+            lines.append("")
+        if paused:
+            lines.append(f"**Paused ({len(paused)})**")
+            for o in paused:
+                branch = f" (branch `{o.branch}`)" if o.branch else ""
+                lines.append(f"- {self._link(o.ticket, o.url, o.title)} - "
+                             f"{o.reason}{branch}")
+            lines.append("")
+        if splits:
+            lines.append(f"**Split ({len(splits)})**")
+            for o in splits:
+                kids = ", ".join(o.created) or "Sub-tickets"
+                lines.append(f"- {self._link(o.ticket, o.url, o.title)} -> {kids}")
+            lines.append("")
+        if errors:
+            lines.append(f"**Errors ({len(errors)})**")
+            for o in errors:
+                lines.append(f"- {self._link(o.ticket, o.url, o.title)} - {o.reason}")
+            lines.append("")
+        if dry:
+            lines.append(f"**Dry run ({len(dry)})**")
+            for o in dry:
+                lines.append(f"- {self._link(o.ticket, o.url, o.title)} - {o.reason}")
+            lines.append("")
+        if skipped:
+            lines.append(f"**Skipped ({len(skipped)})**")
+            for ident, info in sorted(skipped.items()):
+                link = self._link(ident, info.get("url", ""), info.get("title", ""))
+                lines.append(f"- {link} - {info['reason']}")
+            lines.append("")
+        return lines
+
+    def post_report(self):
+        body = "\n".join(self.report_lines())
+        if self.dry_run:
+            self.log("Night report (dry run, not posted):\n" + body)
+            return
+        if not self.project_id or self.tracker is None:
+            self.log("Night report not posted: report.project_id is not set")
+            return
+        try:
+            self.tracker.project_update(self.project_id, body)
+            self.log("Night report posted on the Nightly project")
+        except Exception as e:
+            self.log(f"Night report could not be posted: {e}")
 
     def run(self):
         night = self.config.get("night") or {}
@@ -1129,73 +1838,120 @@ class Night:
         if now < start_at:
             self.log(f"Nightly waits for the Night start at {start.strftime('%H:%M')}")
             while now < start_at:
-                time.sleep(min(30.0, (start_at - now).total_seconds()))
+                self.sleep(min(30.0, (start_at - now).total_seconds()))
                 now = self.clock()
         end_at = datetime.combine(now.date(), end)
         if end_at <= start_at:
             end_at += timedelta(days=1)
         if now >= end_at:
             self.log("the Night window has already ended")
+            self.end_reason = "the Night window had already ended"
+            self.post_report()
             return 0
         self.log(f"Night window {now:%Y-%m-%d %H:%M} -> {end_at:%Y-%m-%d %H:%M}")
 
         brake_count = int(night.get("brake_count", 3))
-        outcomes = []
         stopped_in_row = 0
         exit_code = 0
         while True:
             now = self.clock()
             if now >= end_at:
                 self.log("the Night window ended")
+                self.end_reason = "the Night window ended"
                 break
             minutes_left = (end_at - now).total_seconds() / 60
             if minutes_left < min_start:
                 self.log(f"only {int(minutes_left)} minutes left; no new Attempt starts")
+                self.end_reason = f"the {int(min_start)}-minute rule"
                 break
-            ranked, skipped = self.queue.collect(self.issue)
-            ranked = [t for t in ranked if t.identifier not in self.attempted]
+            if self.quota is not None:
+                self.quota.refresh()
+            if self.quota is not None and self.quota.over_weekly_cap():
+                used = self.quota.weekly_used()
+                self.end_reason = (f"weekly Ollama usage ({used:.1f}%) passed the "
+                                   f"{self.quota.weekly_cap_pct:.0f}% cap")
+                self.log("Brake: " + self.end_reason)
+                exit_code = 1
+                break
+            ranked, skipped = self.queue.collect(self.issue, self.split_parents)
             for issue, reason, unroutable in skipped:
-                self.log(f"skip {issue.get('identifier', '?')}: {reason}")
+                ident = issue.get("identifier", "?")
+                self.skipped[ident] = {"reason": reason,
+                                       "url": issue.get("url", ""),
+                                       "title": issue.get("title", "")}
+                self.log(f"skip {ident}: {reason}")
                 if unroutable and self.tracker is not None and not self.issue:
-                    self.tracker.comment_once(
-                        issue, REPO_MISSING_MARKER, repo_missing_body(reason))
+                    try:
+                        self.tracker.comment_once(
+                            issue, REPO_MISSING_MARKER, repo_missing_body(reason))
+                    except Exception as e:
+                        self.log(f"could not write the missing-repo comment: {e}")
+                if issue.get("_split_parent") and self.tracker is not None:
+                    try:
+                        self.tracker.close_parent(issue)
+                    except Exception as e:
+                        self.log(f"could not close split parent {ident}: {e}")
+            ranked = [t for t in ranked if t.identifier not in self.attempted]
             if not ranked:
                 self.log("no ready Ticket left")
+                self.end_reason = ("no ready Ticket left"
+                                   if (self.outcomes or skipped)
+                                   else "the queue was empty")
                 break
             ticket = ranked[0]
             self.attempted.add(ticket.identifier)
-            self.log(f"Attempt {len(outcomes) + 1}: {ticket.identifier} "
-                     f"(Tier {ticket.tier}) -> {ticket.repo}")
+            resumed_note = ", resumed from a Pause" if ticket.paused else ""
+            self.log(f"Attempt {len(self.outcomes) + 1}: {ticket.identifier} "
+                     f"(Tier {ticket.tier}{resumed_note}) -> {ticket.repo}")
             attempt = Attempt(self.config, self.engine, self.gates, self.github,
                               self.work_root, tracker=self.tracker,
                               guides_dir=self.guides_dir,
                               settings_path=self.settings_path,
-                              dry_run=self.dry_run, clock=self.clock)
+                              dry_run=self.dry_run, clock=self.clock,
+                              quota=self.quota, end_at=end_at)
             outcome = attempt.run(ticket)
-            outcomes.append(outcome)
-            if outcome.kind == "green-pr":
+            self.outcomes.append(outcome)
+            if outcome.kind in ("green-pr", "shipped"):
                 stopped_in_row = 0
-                self.log(f"{outcome.ticket}: green PR {outcome.pr_url}")
-            elif outcome.kind == "shipped":
+                label = "green PR" if outcome.kind == "green-pr" else "shipped"
+                self.log(f"{outcome.ticket}: {label} {outcome.pr_url}".rstrip())
+            elif outcome.kind == "split":
                 stopped_in_row = 0
-                self.log(f"{outcome.ticket}: shipped")
+                self.split_parents.add(outcome.ticket)
+                self.log(f"{outcome.ticket}: split into "
+                         f"{', '.join(outcome.created) or 'Sub-tickets'}")
             elif outcome.kind == "paused":
+                stopped_in_row = 0
                 self.log(f"{outcome.ticket}: paused (does not count toward the Brake)")
+                if outcome.pause_kind == "night" or self.dry_run:
+                    self.end_reason = ("a dry run Paused" if self.dry_run
+                                       else "a Ticket Paused at the end of the Night")
+                    break
+                self.attempted.discard(ticket.identifier)
+                self.quota_waits += 1
+                self.wait_for_quota(end_at)
+                continue
             else:
                 if outcome.kind == "stopped":
                     stopped_in_row += 1
+                else:
+                    stopped_in_row = 0
                 self.log(f"{outcome.ticket}: {outcome.kind}" +
                          (f" ({outcome.reason})" if outcome.reason else ""))
             if stopped_in_row >= brake_count:
-                self.log(f"Brake: {stopped_in_row} Stopped Attempts in a row; "
-                         "the Night ends")
+                self.end_reason = (f"the Brake ({stopped_in_row} Stopped Attempts "
+                                   "in a row)")
+                self.log("Brake: " + self.end_reason + "; the Night ends")
                 exit_code = 1
                 break
-        green = sum(1 for o in outcomes if o.kind == "green-pr")
-        dry = sum(1 for o in outcomes if o.kind == "dry-run")
-        stopped = sum(1 for o in outcomes if o.kind == "stopped")
-        self.log(f"Night done: {len(outcomes)} Attempts, {green} green PRs, "
-                 f"{dry} dry-run, {stopped} stopped")
+        green = sum(1 for o in self.outcomes if o.kind == "green-pr")
+        dry = sum(1 for o in self.outcomes if o.kind == "dry-run")
+        stopped = sum(1 for o in self.outcomes if o.kind == "stopped")
+        split = sum(1 for o in self.outcomes if o.kind == "split")
+        paused = sum(1 for o in self.outcomes if o.kind == "paused")
+        self.log(f"Night done: {len(self.outcomes)} Attempts, {green} green PRs, "
+                 f"{split} split, {paused} paused, {dry} dry-run, {stopped} stopped")
+        self.post_report()
         return exit_code
 
 
@@ -1274,13 +2030,14 @@ def main(argv=None):
             night_id = "nightly-" + datetime.now().strftime("%m%d")
             open_log(os.environ.get("NIGHTLY_LOG_DIR") or paths.get("log_dir",
                       "~/Library/Logs/nightly"), night_id)
-            log(f"Nightly M2 on {here}; config {args.config}; dry_run={args.dry_run}")
+            log(f"Nightly M4 on {here}; config {args.config}; dry_run={args.dry_run}")
             tracker = Tracker(linear, config.get("linear"), dry_run=args.dry_run)
             night = Night(config, queue, Engine(config.get("engine")),
                           Gates(config.get("gates")), GitHub(config.get("github")),
                           os.environ.get("NIGHTLY_WORK_ROOT") or paths.get("work_root",
                           "~/nightly-work"), tracker=tracker, dry_run=args.dry_run,
-                          issue=args.issue or None)
+                          issue=args.issue or None,
+                          quota=Quota(config.get("quota"), env))
             return night.run()
         finally:
             lock.release()
