@@ -28,6 +28,65 @@ import kindslib  # noqa: E402
 REAL_KINDS = ROOT.parents[1] / "kinds.yaml"
 REAL_GUARDRAILS = ROOT.parents[2] / "guardrails"
 
+JOB_OPENING_KINDS = """
+version: 1
+queue_order: [agent:job-opening]
+defaults:
+  guardrails: [core]
+  budget: {max_turns: 4, timeout_min: 2}
+  stop_and_ask: [missing_inputs, external_action, confidence_below_0_6]
+kinds:
+  agent:job-opening:
+    description: A job opening Alex might apply to.
+    default_blocks: [decode, reputation, extras]
+    blocks:
+      decode:
+        mode: recipe
+        steps:
+          - Archetype.
+          - Must-haves vs nice-to-haves.
+      reputation:
+        mode: outcome
+        goal: Verdict on the company.
+        done_when:
+          - At least 3 dated sources.
+      interview:
+        mode: outcome
+        goal: Top 10 likely questions.
+        done_when:
+          - Every question maps to a story.
+      extras:
+        mode: explore
+        question: What else would change the call?
+    refs: [jobbjakt/targets.md]
+"""
+
+MULTI_KINDS = """
+version: 1
+queue_order: [agent:summarize, agent:freestyle]
+defaults:
+  guardrails: [core]
+  budget: {max_turns: 4, timeout_min: 2}
+  stop_and_ask: [missing_inputs, external_action, confidence_below_0_6]
+kinds:
+  agent:summarize:
+    description: Notes.
+    default_blocks: [notes]
+    blocks:
+      notes:
+        mode: recipe
+        steps:
+          - 5-7 key ideas.
+  agent:freestyle:
+    description: Anything useful.
+    default_blocks: [choose]
+    blocks:
+      choose:
+        mode: explore
+        question: What would help Alex most?
+        ideas: [risks, next_3_actions]
+"""
+
 GIT_ENV = {
     "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
@@ -83,6 +142,7 @@ class FakeLinear:
         self.writes = []
         self.created = []
         self.relations = []
+        self.documents = []
         self.project_updates = []
         self.fail_comment_marker = None
         self.failed_comments = []
@@ -166,6 +226,13 @@ class FakeLinear:
             "issue": {"identifier": blocker["identifier"],
                       "state": copy.deepcopy(blocker["state"])}})
         self.writes.append(("relation", blocker_id, blocked_id))
+
+    def create_document(self, issue_id, title, content):
+        url = f"https://linear.app/lage/document/doc-{len(self.documents) + 1}"
+        self.documents.append({"issue": issue_id, "title": title,
+                               "content": content, "url": url})
+        self.writes.append(("document", issue_id, title, content))
+        return url
 
     def project_update(self, project_id, body):
         self.project_updates.append((project_id, body))
@@ -357,6 +424,44 @@ if mode == "errand":
           "- Not verified: the current price.\\n"
           "- Assumed: Alex wants the notes for work.")
     sys.exit(0)
+if mode == "errand-sections":
+    found = re.search(r"## Kind (agent:\\S+)", prompt)
+    label = found.group(1) if found else "agent:unknown"
+    print("**Verdict:** Worked %s.\\n"
+          "- Fact one for %s (2026-03-14, example.com).\\n"
+          "- Fact two.\\n"
+          "- Fact three.\\n\\n"
+          "**Gaps / assumptions:**\\n"
+          "- Not verified: the current price.\\n"
+          "- Assumed: Alex wants this." % (label, label))
+    sys.exit(0)
+if mode == "errand-blocks":
+    blocks = re.findall(r"### Block (\\w+)", prompt)
+    print("**Verdict:** Blocks: %s.\\n"
+          "- Fact one (2026-03-14, example.com).\\n"
+          "- Fact two.\\n"
+          "- Fact three.\\n\\n"
+          "**Gaps / assumptions:**\\n"
+          "- Not verified: one.\\n"
+          "- Assumed: two." % ", ".join(blocks))
+    sys.exit(0)
+if mode == "needs-info":
+    print("NIGHTLY_NEEDS_INFO:\\n"
+          "- Which course URL should I use?\\n"
+          "- Do you want notes or an outline?")
+    sys.exit(0)
+if mode == "document":
+    print("**Verdict:** Worth doing.\\n"
+          "- The core idea is explained clearly (2026-03-14, example.com).\\n"
+          "- It gives three concrete actions.\\n"
+          "- The advanced part needs a paid account.\\n\\n"
+          "**Gaps / assumptions:**\\n"
+          "- Not verified: the current price.\\n"
+          "- Assumed: Alex wants the notes for work.\\n\\n"
+          "NIGHTLY_DOCUMENT:\\n"
+          "# Long notes\\n\\n"
+          "A long section that does not fit in the comment.")
+    sys.exit(0)
 if mode == "split":
     print("NIGHTLY_SPLIT: the whole feature is too big for one PR")
     sys.exit(0)
@@ -518,7 +623,7 @@ class NightCase(unittest.TestCase):
         for key in ("FAKE_ENGINE_MODE", "FAKE_ENGINE_MODES", "FAKE_GH_CHECKS",
                     "FAKE_SPLIT_JSON", "FAKE_GH_EXISTING", "FAKE_GH_MOVE_MAIN",
                     "FAKE_GH_CHECKS_SLEEP", "FAKE_PLAN_JSON", "FAKE_PLAN_SEQ",
-                    "FAKE_GH_OPEN_NIGHTLY", "FAKE_PLAN_WRITES"):
+                    "FAKE_GH_OPEN_NIGHTLY", "FAKE_PLAN_WRITES", "NIGHTLY_KINDS"):
             os.environ.pop(key, None)
         self.addCleanup(self.restore_env)
         self.logs = []
@@ -530,7 +635,7 @@ class NightCase(unittest.TestCase):
                     "FAKE_QUOTA_OUT", "FAKE_SPLIT_JSON", "FAKE_GH_EXISTING",
                     "FAKE_GH_MOVE_MAIN", "FAKE_GH_CHECKS_SLEEP", "FAKE_PLAN_JSON",
                     "FAKE_PLAN_SEQ", "FAKE_GH_OPEN_NIGHTLY", "FAKE_PLAN_WRITES",
-                    "FAKE_ORIGIN"):
+                    "FAKE_ORIGIN", "NIGHTLY_KINDS"):
             os.environ.pop(key, None)
 
     def write_script(self, name, body):
@@ -2298,6 +2403,113 @@ class ErrandTest(NightCase):
         self.assertFalse([write for write in self.linear.writes
                           if write[0] in ("comment", "update", "label")])
         self.assertTrue(any("errand LAG-2: dry run" in line for line in self.logs))
+
+    def test_the_how_to_job_opening_example_runs_end_to_end(self):
+        os.environ["FAKE_ENGINE_MODES"] = "LAG-2:errand"
+        kinds = kindslib.Kinds(kindslib.parse_yaml(JOB_OPENING_KINDS))
+        night = self.make_night(
+            [self.errand(labels=("agent:job-opening",),
+                         title="A job opening",
+                         description="A platform role at example.com")],
+            AdvancingClock(datetime(2026, 12, 13, 0, 1)), kinds=kinds)
+        self.assertEqual(night.run(), 0)
+
+        self.assertEqual(len(self.result_comments("LAG-2")), 1)
+        self.assertEqual(self.engine_starts(), ["LAG-2"])
+        self.assertIn("lbl-done", [
+            write[3] for write in self.linear.writes
+            if write[0] == "update"][-1])
+        self.assertIn("agent:job-opening", self.project_updates()[0][1])
+
+    def test_the_agent_brief_picks_a_block_that_is_not_a_default(self):
+        os.environ["FAKE_ENGINE_MODES"] = "LAG-2:errand-blocks"
+        kinds = kindslib.Kinds(kindslib.parse_yaml(JOB_OPENING_KINDS))
+        description = ("Some context.\n\n## Agent brief\n"
+                       "blocks: [decode, interview]\n"
+                       "note: Poland/EU remote only.")
+        night = self.make_night(
+            [self.errand(labels=("agent:job-opening",), description=description)],
+            AdvancingClock(datetime(2026, 12, 13, 0, 1)), kinds=kinds)
+        self.assertEqual(night.run(), 0)
+
+        body = self.result_comments("LAG-2")[0]
+        self.assertIn("Blocks: decode, interview.", body)
+        self.assertNotIn("reputation", body)
+
+    def test_two_kinds_are_one_comment_with_two_sections_and_one_done(self):
+        os.environ["FAKE_ENGINE_MODES"] = "LAG-2:errand-sections"
+        kinds = kindslib.Kinds(kindslib.parse_yaml(MULTI_KINDS))
+        night = self.make_night([self.errand(labels=("agent:summarize",
+                                                     "agent:freestyle"))],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)),
+                                kinds=kinds)
+        self.assertEqual(night.run(), 0)
+
+        results = self.result_comments("LAG-2")
+        self.assertEqual(len(results), 1)
+        self.assertIn("## agent:summarize", results[0])
+        self.assertIn("## agent:freestyle", results[0])
+        self.assertLess(results[0].index("## agent:summarize"),
+                        results[0].index("## agent:freestyle"))
+        self.assertEqual(len(self.claim_comments("LAG-2")), 1)
+        done = [write for write in self.linear.writes
+                if write[0] == "update" and write[3] and "lbl-done" in write[3]]
+        self.assertEqual(len(done), 1)
+        self.assertEqual(self.engine_starts(), ["LAG-2", "LAG-2"])  # Queue order
+
+    def test_a_recipe_with_a_missing_input_asks_and_adds_needs_info(self):
+        os.environ["FAKE_ENGINE_MODES"] = "LAG-2:needs-info"
+        night = self.make_night([self.errand(description="Turn this into notes.")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+
+        comments = [body for body in self.comments_on("LAG-2")
+                    if nightly.CLAIM_MARKER not in body]
+        self.assertEqual(len(comments), 1)
+        self.assertNotIn(nightly.RESULT_MARKER, comments[0])
+        self.assertIn("Which course URL should I use?", comments[0])
+        self.assertEqual(self.result_comments("LAG-2"), [])
+        updates = [write for write in self.linear.writes if write[0] == "update"]
+        self.assertIn("lbl-needs-info", updates[-1][3])
+        self.assertNotIn("lbl-done", updates[-1][3])
+        self.assertEqual(updates[-1][2], "st-todo")     # ready for a re-run
+        self.assertIn("needs-info", self.project_updates()[0][1])
+
+    def test_long_output_becomes_a_linked_linear_document(self):
+        os.environ["FAKE_ENGINE_MODES"] = "LAG-2:document"
+        night = self.make_night([self.errand()],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+
+        self.assertEqual(len(self.linear.documents), 1)
+        document = self.linear.documents[0]
+        self.assertIn("Long notes", document["content"])
+        self.assertIn("LAG-2", document["title"])
+        body = self.result_comments("LAG-2")[0]
+        self.assertIn(document["url"], body)
+        self.assertNotIn("A long section that does not fit", body)
+        self.assertIn("lbl-done", [
+            write[3] for write in self.linear.writes
+            if write[0] == "update"][-1])
+
+    def test_an_invalid_kinds_file_is_reported_and_runs_no_errand(self):
+        bad = self.tmp / "bad-kinds.yaml"
+        bad.write_text("version: 1\nqueue_order: [agent:summarize]\n"
+                       "kinds:\n  agent:summarize:\n"
+                       "    default_blocks: [notes]\n    blocks:\n"
+                       "      notes:\n        mode: recipe\n")
+        os.environ["NIGHTLY_KINDS"] = str(bad)
+        night = self.make_night([self.errand()],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)),
+                                kinds=False)
+        self.assertEqual(night.run(), 0)
+
+        self.assertFalse(self.engine_log.exists())
+        self.assertEqual(self.comments_on("LAG-2"), [])
+        report = self.project_updates()[0][1]
+        self.assertIn("kinds.yaml", report)
+        self.assertIn("has no steps", report)
+        self.assertIn("Errands are off", report)
 
 
 class NightReportTest(NightCase):

@@ -91,6 +91,16 @@ DEFAULT_ERRAND_TIMEOUT_MIN = 20
 ERRAND_DONE_LABEL = "agent:done"
 CLAIM_MARKER = "<!-- agent:claim -->"    # shared with the kinds resolver
 RESULT_MARKER = "<!-- agent:result -->"
+NEEDS_INFO_MARKER = "<!-- agent:needs-info -->"
+NEEDS_INFO_LABEL = "needs-info"
+NEEDS_INFO_SIGNAL = "NIGHTLY_NEEDS_INFO:"   # first line: ask, do not finish
+DOCUMENT_SIGNAL = "NIGHTLY_DOCUMENT:"       # long output after this line
+STOP_REASONS = {
+    "missing_inputs": "a required input is missing",
+    "conflicting_instructions": "the instructions conflict",
+    "external_action": "an external action is needed (send, sign up, contact)",
+    "confidence_below_0_6": "your confidence is below 0.6",
+}
 QUOTA_OUT = re.compile(
     r"(?:^|\D)429(?:\D|$)|too many requests|usage limit|quota exceeded|"
     r"rate limit|insufficient credit|out of credits", re.I)
@@ -286,7 +296,14 @@ def load_kindslib(config=None):
     if spec is None or spec.loader is None:
         raise SetupError(f"could not load the shared kinds resolver: {path}")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # dataclasses looks the class's module up in sys.modules while the module
+    # executes; register it first or loading by path fails (Python 3.11).
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(spec.name, None)
+        raise
     return module
 
 
@@ -547,6 +564,27 @@ class Linear:
         data = self._query(query, {"input": {"issueId": issue_id, "body": body}})
         if not ((data.get("data") or {}).get("commentCreate") or {}).get("success"):
             raise SetupError("Linear refused the comment")
+
+    def create_document(self, issue_id, title, content):
+        """Create one Linear Document attached to the issue; return its URL."""
+        query = """mutation($input: DocumentCreateInput!) {
+          documentCreate(input: $input) {
+            success
+            document { id slugId url }
+          }
+        }"""
+        data = self._query(query, {"input": {
+            "issueId": issue_id, "title": title, "content": content}})
+        result = (data.get("data") or {}).get("documentCreate") or {}
+        document = result.get("document") or {}
+        if not result.get("success"):
+            raise SetupError("Linear refused the document")
+        url = document.get("url") or (
+            f"https://linear.app/lage/document/{document['slugId']}"
+            if document.get("slugId") else "")
+        if not url:
+            raise SetupError("Linear returned no document URL")
+        return url
 
     def team_meta(self, team):
         """Label and state ids for one team, by name. Read once per Night."""
@@ -1508,6 +1546,33 @@ class Tracker:
                                      label_ids=list(dict.fromkeys(current)))
         return posted
 
+    def errand_needs_info(self, issue, marker, body,
+                          label=NEEDS_INFO_LABEL):
+        """Post the exact questions, add `needs-info`, move back to Todo.
+
+        No `agent:done`: the issue waits for Alex's answer. A distinct marker
+        keeps a later re-run free to post its own Result comment.
+        """
+        if self.dry_run:
+            return False
+        _labels, states = self.meta()
+        label_id = self.ensure_label(label)
+        if not label_id:
+            raise SetupError(f"could not find or create the label {label}")
+        current = [node.get("id") for node in
+                   ((issue.get("labels") or {}).get("nodes") or []) if node.get("id")]
+        current.append(label_id)
+        posted = self.comment_once(issue, marker, f"{marker}\n{body}")
+        self.linear.update_issue(issue["id"], state_id=states.get(self.todo),
+                                 label_ids=list(dict.fromkeys(current)))
+        return posted
+
+    def errand_document(self, issue, title, content):
+        """One Linear Document for long Errand output; return its URL."""
+        if self.dry_run:
+            return ""
+        return self.linear.create_document(issue["id"], title, content)
+
     def stopped(self, issue, reason, pr_url="", draft=True):
         """The one Stopped outcome: ready-for-human, Todo, and a comment with the reason."""
         if self.dry_run:
@@ -2388,25 +2453,38 @@ class ErrandOutcome:
     url: str = ""
 
 
-def build_errand_prompt(plan, guardrails):
-    """The whole instruction for one Errand: guardrails, Kind Blocks, issue, shape."""
+def build_errand_prompt(plan, guardrails, kind=None):
+    """The instruction for one Kind of an Errand: guardrails, Blocks, issue, shape."""
+    kinds = [kind] if kind is not None else [k for k in plan.kinds if not k.is_dev]
     parts = ["""You are Nightly, Alex's overnight agent. Work this Errand for information.
 There is no repo and no code: do not write files, run shell commands or change
 anything. Read-only web is allowed. Never send, publish or contact anyone."""]
     if guardrails:
         parts.append("## Guardrails (Heim/guardrails)\n" + guardrails)
-    for kind in plan.kinds:
-        if kind.is_dev:
-            continue
-        section = [f"## Kind {kind.label}"]
-        if kind.description:
-            section.append(kind.description)
-        section += [block.render() for block in kind.blocks]
+    for work in kinds:
+        section = [f"## Kind {work.label}"]
+        if work.description:
+            section.append(work.description)
+        if work.refs:
+            section.append("Refs (open only if you need them): " + ", ".join(work.refs))
+        section += [block.render() for block in work.blocks]
         parts.append("\n".join(section))
     if plan.note:
         parts.append("## Issue brief note\n" + plan.note)
     parts.append(f"## Issue {plan.identifier}: {plan.title}\n\n"
                  + (clip(plan.description, 20000) or "(the issue has no description)"))
+    stop_rules = [STOP_REASONS.get(name, name.replace("_", " "))
+                  for name in plan.stop_and_ask]
+    if stop_rules:
+        parts.append("""## Stop and ask
+Stop and ask instead of answering when: %s.
+- A recipe Block with a missing input never guesses: ask the exact questions.
+- An outcome or explore Block does a cheap first pass, then asks for what is
+  still missing.
+
+To ask, put %s on its own first line, then the comment body: the exact
+questions (and, for outcome/explore, what the first pass found).""" % (
+            "; ".join(stop_rules), NEEDS_INFO_SIGNAL))
     parts.append("""## Output
 Post exactly one Result comment in this shape:
 
@@ -2415,15 +2493,60 @@ Post exactly one Result comment in this shape:
 - Each source carries its date inline, e.g. "(2026-03-14, example.com)".
 - **Gaps / assumptions:** exactly 2 items.
 
-Reply with the comment body only: no preamble, no title above the verdict.""")
+If the full answer is longer than that shape, keep the comment short and put the
+long Markdown after a line containing only %s; Nightly adds it to a Linear
+Document and links it from the comment.
+
+Reply with the comment body only: no preamble, no title above the verdict.""" %
+                 DOCUMENT_SIGNAL)
     return "\n\n".join(parts)
 
 
+def parse_errand_output(text):
+    """Split a model answer into (comment body, long document, needs-info)."""
+    body_lines, document_lines = [], []
+    needs_info, in_document = False, False
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if not in_document and stripped.startswith(DOCUMENT_SIGNAL):
+            in_document = True
+            rest = stripped[len(DOCUMENT_SIGNAL):].strip()
+            if rest:
+                document_lines.append(rest)
+            continue
+        if in_document:
+            document_lines.append(line)
+            continue
+        if stripped.startswith(NEEDS_INFO_SIGNAL):
+            needs_info = True
+            rest = stripped[len(NEEDS_INFO_SIGNAL):].strip()
+            if rest:
+                body_lines.append(rest)
+            continue
+        body_lines.append(line)
+    return ("\n".join(body_lines).strip(),
+            "\n".join(document_lines).strip(), needs_info)
+
+
+def _errand_sections(sections):
+    """One section per Kind when there are several; the plain body when one."""
+    if len(sections) == 1:
+        return sections[0][1]
+    return "\n\n".join(f"## {kind.label}\n\n{body}" for kind, body in sections)
+
+
 class Errand:
-    """One Errand: claim, one read-only model call, one Result comment, agent:done."""
+    """One Errand: claim, read-only model calls, one Result comment, agent:done.
+
+    One call per Kind, assembled into one comment with one section per Kind.
+    A model that stops to ask produces one questions comment and `needs-info`,
+    never `agent:done`.
+    """
 
     def __init__(self, engine, tracker, work_root, guardrails_dir,
                  claim_marker="", result_marker="", done_label=ERRAND_DONE_LABEL,
+                 needs_info_marker=NEEDS_INFO_MARKER,
+                 needs_info_label=NEEDS_INFO_LABEL,
                  dry_run=False, clock=datetime.now, end_at=None, log_fn=log):
         self.engine = engine
         self.tracker = tracker
@@ -2432,6 +2555,8 @@ class Errand:
         self.claim_marker = claim_marker
         self.result_marker = result_marker
         self.done_label = done_label
+        self.needs_info_marker = needs_info_marker
+        self.needs_info_label = needs_info_label
         self.dry_run = dry_run
         self.clock = clock
         self.end_at = end_at
@@ -2455,54 +2580,86 @@ class Errand:
             timeout = max(1, min(timeout, int(left)))
         return turns, timeout
 
+    def _fail(self, outcome, reason):
+        outcome.reason = reason
+        self.log(f"errand {outcome.ticket}: {reason}")
+        return outcome
+
     def run(self, plan):
-        kind = ", ".join(plan.kind_labels)
-        outcome = ErrandOutcome(plan.identifier, kind, "error",
+        kinds = [kind for kind in plan.kinds if not kind.is_dev]
+        label = ", ".join(kind.label for kind in kinds) or ", ".join(plan.kind_labels)
+        outcome = ErrandOutcome(plan.identifier, label, "error",
                                 title=plan.title, url=plan.url)
         try:
             guardrails = self.guardrails(plan)
         except SetupError as e:
-            outcome.reason = str(e)
-            self.log(f"errand {plan.identifier}: {e}")
-            return outcome
+            return self._fail(outcome, str(e))
         if self.dry_run:
-            self.log(f"errand {plan.identifier}: dry run; would claim it, run {kind}, "
+            self.log(f"errand {plan.identifier}: dry run; would claim it, run {label}, "
                      "post one Result comment and add agent:done")
             outcome.status = "dry-run"
             return outcome
-        prompt = build_errand_prompt(plan, guardrails)
         try:
-            self.tracker.claim(plan.issue, self.claim_marker, kind)
+            self.tracker.claim(plan.issue, self.claim_marker, label)
         except Exception as e:
-            outcome.reason = f"could not claim the issue: {e}"
-            self.log(f"errand {plan.identifier}: {outcome.reason}")
-            return outcome
+            return self._fail(outcome, f"could not claim the issue: {e}")
         turns, timeout = self.budget(plan)
         root = Path(self.work_root).expanduser()
         root.mkdir(parents=True, exist_ok=True)
-        scratch = Path(tempfile.mkdtemp(
-            prefix=f"errand-{slug(plan.identifier)}-", dir=str(root)))
-        try:
-            result = self.engine.run(prompt, scratch, read_only=True,
-                                     timeout=timeout, turn_cap=turns)
-        finally:
-            shutil.rmtree(scratch, ignore_errors=True)
-        if result.status != "finished":
-            outcome.reason = f"engine {result.status}"
-            self.log(f"errand {plan.identifier}: {outcome.reason}")
+        sections, documents, questions = [], [], []
+        for kind in kinds:                       # Queue order, one call per Kind
+            prompt = build_errand_prompt(plan, guardrails, kind)
+            scratch = Path(tempfile.mkdtemp(
+                prefix=f"errand-{slug(plan.identifier)}-", dir=str(root)))
+            try:
+                result = self.engine.run(prompt, scratch, read_only=True,
+                                         timeout=timeout, turn_cap=turns)
+            finally:
+                shutil.rmtree(scratch, ignore_errors=True)
+            if result.status != "finished":
+                return self._fail(outcome, f"engine {result.status}")
+            body, document, needs_info = parse_errand_output(result.output or "")
+            if needs_info:
+                if not body:
+                    return self._fail(
+                        outcome, "the model asked for information but asked no questions")
+                questions.append((kind, body))
+                break
+            if not body:
+                return self._fail(outcome, "the model returned no Result comment")
+            sections.append((kind, body))
+            if document:
+                documents.append((kind, document))
+
+        if questions:
+            parts = list(sections) + questions
+            body = _errand_sections(parts)
+            try:
+                self.tracker.errand_needs_info(
+                    plan.issue, self.needs_info_marker, body, self.needs_info_label)
+            except Exception as e:
+                return self._fail(outcome, f"could not post the questions: {e}")
+            outcome.status = "needs-info"
+            outcome.reason = "questions posted"
             return outcome
-        body = (result.output or "").strip()
-        if not body:
-            outcome.reason = "the model returned no Result comment"
-            self.log(f"errand {plan.identifier}: {outcome.reason}")
-            return outcome
+        if not sections:
+            return self._fail(outcome, "the model returned no Result comment")
+
+        body = _errand_sections(sections)
+        if documents:
+            title = clip(f"{plan.identifier}: {plan.title} - long output", 200)
+            content = "\n\n".join(f"## {kind.label}\n\n{text}"
+                                  for kind, text in documents)
+            try:
+                url = self.tracker.errand_document(plan.issue, title, content)
+            except Exception as e:
+                return self._fail(outcome, f"could not create the Linear Document: {e}")
+            body += f"\n\nLong output: [{title}]({url})"
         try:
             self.tracker.errand_result(plan.issue, self.result_marker, body,
                                        self.done_label)
         except Exception as e:
-            outcome.reason = f"could not post the Result comment: {e}"
-            self.log(f"errand {plan.identifier}: {outcome.reason}")
-            return outcome
+            return self._fail(outcome, f"could not post the Result comment: {e}")
         outcome.status = "done"
         return outcome
 
@@ -2540,10 +2697,15 @@ class Night:
         self.end_at = None
         self.kinds = kinds
         self.kindslib = kindslib
-        self.kinds_loaded = kinds is not None
+        self.kinds_loaded = bool(kinds)
+        self.kinds_error = ""
         self.claim_marker = getattr(kindslib, "CLAIM_MARKER", CLAIM_MARKER)
         self.result_marker = getattr(kindslib, "RESULT_MARKER", RESULT_MARKER)
         self.done_label = getattr(kindslib, "DONE_LABEL", ERRAND_DONE_LABEL)
+        self.needs_info_marker = getattr(kindslib, "NEEDS_INFO_MARKER",
+                                         NEEDS_INFO_MARKER)
+        self.needs_info_label = getattr(kindslib, "NEEDS_INFO_LABEL",
+                                        NEEDS_INFO_LABEL)
         self.guardrails_dir = (Path(guardrails_dir).expanduser() if guardrails_dir
                                else default_guardrails_dir(config))
         self.guides_dir = guides_dir_for(config)
@@ -2584,9 +2746,14 @@ class Night:
             self.claim_marker = getattr(module, "CLAIM_MARKER", CLAIM_MARKER)
             self.result_marker = getattr(module, "RESULT_MARKER", RESULT_MARKER)
             self.done_label = getattr(module, "DONE_LABEL", ERRAND_DONE_LABEL)
+            self.needs_info_marker = getattr(module, "NEEDS_INFO_MARKER",
+                                             NEEDS_INFO_MARKER)
+            self.needs_info_label = getattr(module, "NEEDS_INFO_LABEL",
+                                            NEEDS_INFO_LABEL)
         except Exception as e:
             self.kinds = None
-            self.log(f"Errands are off for this Night: {e}")
+            self.kinds_error = f"{Path(kinds_path(self.config)).name}: {e}"
+            self.log(f"Errands are off for this Night: {self.kinds_error}")
 
     def _next_errand(self):
         """The best Errand from the same Linear read, or None. Dev work comes first."""
@@ -2619,6 +2786,8 @@ class Night:
             self.engine, self.tracker, self.work_root,
             self.guardrails_dir, claim_marker=self.claim_marker,
             result_marker=self.result_marker, done_label=self.done_label,
+            needs_info_marker=self.needs_info_marker,
+            needs_info_label=self.needs_info_label,
             dry_run=self.dry_run, clock=self.clock, end_at=self.end_at,
             log_fn=self.log)
         outcome = errand.run(plan)
@@ -2685,7 +2854,10 @@ class Night:
                    if ident not in seen}
         if (not any((shipped, stopped, errors, paused, splits, dry, self.errands))
                 and not skipped):
-            return [f"Nightly {date}: {why}. Weekly quota used: {used_text}."]
+            line = f"Nightly {date}: {why}. Weekly quota used: {used_text}."
+            if self.kinds_error:
+                line += f" Errands are off: {self.kinds_error}."
+            return [line]
         runs = 1 + self.quota_waits if (self.outcomes or self.errands) else 0
         summary = (f"Runs: {runs} ({len(self.outcomes)} Attempts). "
                    f"Quota waits: {self.quota_waits}. Weekly quota used: {used_text}.")
@@ -2697,6 +2869,8 @@ class Night:
             f"Night ended: {why}.",
             summary, "",
         ]
+        if self.kinds_error:
+            lines += [f"**Errands are off** - {self.kinds_error}", ""]
         if shipped:
             lines.append(f"**Shipped ({len(shipped)})**")
             for o in shipped:

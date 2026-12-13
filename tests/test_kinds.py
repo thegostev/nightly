@@ -47,6 +47,83 @@ kinds:
           - Write the notes.
 """
 
+# The four example Kinds exactly as the how-to writes them (kinds-yaml-guide.md).
+EXAMPLES = """
+version: 1
+
+queue_order: [agent:dev, agent:job-opening, agent:summarize, agent:freestyle]
+
+defaults:
+  agents: [familiar, nightly]
+  budget: {max_turns: 40, timeout_min: 20}
+  output:
+    comment: [verdict, bullets_3_5, sources_dated, gaps_assumptions_2]
+    long: linear_document
+  stop_and_ask:
+    - missing_inputs
+    - conflicting_instructions
+    - external_action
+    - confidence_below_0_6
+  guardrails: [core, errand-output]
+  gates:
+    web: read
+    linear_write: [comment, document, label]
+
+kinds:
+  agent:job-opening:
+    description: A job opening Alex might apply to.
+    default_blocks: [decode, reputation, extras]
+    blocks:
+      decode:
+        mode: recipe
+        steps:
+          - Archetype - what kind of person they want, in one line.
+          - Must-haves vs nice-to-haves.
+          - Hidden signals (team stage, on-call, pace, "fast-paced" = red flag).
+          - Pay, contract type (B2B?), location and remote rules.
+          - Fit vs Alex's targets (pay floor, remote EU, infra/platform).
+      reputation:
+        mode: outcome
+        goal: Verdict on the company - proceed, caution, avoid, or not enough evidence.
+        done_when:
+          - At least 3 dated sources (reviews, news, forums).
+          - Recurring complaints named, or "none found".
+      interview:
+        mode: outcome
+        goal: Top 10 likely questions, each linked to one of Alex's stories.
+        done_when:
+          - Every question maps to a story or is marked "no story yet".
+      extras:
+        mode: explore
+        question: What else would change the apply / don't-apply call?
+    refs: [jobbjakt/targets.md]
+
+  agent:summarize:
+    description: A course, video, PDF or thread to turn into notes.
+    default_blocks: [notes]
+    blocks:
+      notes:
+        mode: recipe
+        steps:
+          - 5-7 key ideas in plain words.
+          - What Alex can do with it (max 3 actions).
+          - Open questions.
+
+  agent:freestyle:
+    description: Anything. Do what adds the most value for Alex.
+    default_blocks: [choose]
+    blocks:
+      choose:
+        mode: explore
+        question: What would help Alex most with this issue?
+        ideas: [risks, next_3_actions, missing_info, options, reputation_check, cost_estimate]
+        start_with: "What I chose and why"
+
+  agent:dev:
+    description: Code work. Uses each agent's own dev flow.
+    handler: dev
+"""
+
 
 class RealFileTest(unittest.TestCase):
     def setUp(self):
@@ -147,6 +224,94 @@ class SelectionTableTest(unittest.TestCase):
         delegated = issue("agent:summarize", delegate={"id": "u1"})
         self.assertTrue(self.kinds.resolve(delegated, agent="familiar").ok)
 
+    def test_several_kinds_resolve_in_queue_order(self):
+        kinds = kindslib.Kinds(kindslib.parse_yaml(EXAMPLES))
+        result = kinds.resolve(issue("agent:freestyle", "agent:summarize",
+                                     "agent:job-opening"))
+        self.assertTrue(result.ok, result.skip)
+        self.assertEqual(result.plan.kind_labels,
+                         ["agent:job-opening", "agent:summarize",
+                          "agent:freestyle"])
+        self.assertEqual(
+            [[block.name for block in kind.blocks] for kind in result.plan.kinds],
+            [["decode", "reputation", "extras"], ["notes"], ["choose"]])
+
+    def test_a_kind_agents_list_overrides_the_default(self):
+        data = kindslib.parse_yaml(MINIMAL)
+        data["defaults"]["agents"] = ["nightly"]
+        data["kinds"]["agent:summarize"]["agents"] = ["familiar"]
+        kinds = kindslib.Kinds(data)
+        self.assertTrue(kinds.resolve(issue("agent:summarize"),
+                                      agent="nightly").skip)
+        delegated = issue("agent:summarize", delegate={"id": "u1"})
+        self.assertTrue(kinds.resolve(delegated, agent="familiar").ok)
+
+
+class ExampleKindsTest(unittest.TestCase):
+    """Every Kind in the how-to loads, and its Blocks keep their mode fields."""
+
+    def setUp(self):
+        self.kinds = kindslib.Kinds(kindslib.parse_yaml(EXAMPLES))
+
+    def blocks(self, label, description=""):
+        result = self.kinds.resolve(issue(label, description=description))
+        self.assertTrue(result.ok, result.skip)
+        return result.plan.kinds[0].blocks
+
+    def test_the_four_example_kinds_load(self):
+        self.assertEqual(set(self.kinds.kinds),
+                         {"agent:dev", "agent:job-opening",
+                          "agent:summarize", "agent:freestyle"})
+
+    def test_job_opening_runs_its_default_blocks_in_order(self):
+        blocks = self.blocks("agent:job-opening")
+        self.assertEqual([block.name for block in blocks],
+                         ["decode", "reputation", "extras"])
+        self.assertEqual([block.mode for block in blocks],
+                         ["recipe", "outcome", "explore"])
+        self.assertEqual(len(blocks[0].steps), 5)
+        self.assertIn("Verdict on the company", blocks[1].goal)
+        self.assertEqual(len(blocks[1].done_when), 2)
+        self.assertEqual(blocks[2].question,
+                         "What else would change the apply / don't-apply call?")
+
+    def test_the_recipe_block_renders_its_steps(self):
+        text = self.blocks("agent:job-opening")[0].render()
+        self.assertIn("### Block decode (recipe)", text)
+        self.assertIn("1. Archetype", text)
+        self.assertIn("5. Fit vs Alex's targets", text)
+
+    def test_the_outcome_block_renders_goal_and_done_when(self):
+        text = self.blocks("agent:job-opening")[1].render()
+        self.assertIn("Goal: Verdict on the company", text)
+        self.assertIn("- Recurring complaints named", text)
+
+    def test_the_explore_block_renders_question_ideas_and_start_with(self):
+        blocks = self.blocks("agent:freestyle")
+        self.assertEqual([block.name for block in blocks], ["choose"])
+        text = blocks[0].render()
+        self.assertIn("Question: What would help Alex most", text)
+        self.assertIn("risks", text)
+        self.assertIn("Start with: What I chose and why", text)
+
+    def test_the_summarize_example_still_loads(self):
+        blocks = self.blocks("agent:summarize")
+        self.assertEqual([block.name for block in blocks], ["notes"])
+        self.assertEqual(len(blocks[0].steps), 3)
+
+    def test_the_dev_example_is_a_handler_with_no_blocks(self):
+        dev = self.kinds.kinds["agent:dev"]
+        self.assertTrue(dev.is_dev)
+        self.assertEqual(dev.all_blocks, {})
+
+    def test_every_example_kind_resolves_to_a_plan(self):
+        for label in ("agent:dev", "agent:job-opening",
+                      "agent:summarize", "agent:freestyle"):
+            with self.subTest(label):
+                result = self.kinds.resolve(issue(label))
+                self.assertTrue(result.ok, result.skip)
+                self.assertEqual(result.plan.kind_label, label)
+
 
 class BriefTest(unittest.TestCase):
     def setUp(self):
@@ -166,6 +331,45 @@ class BriefTest(unittest.TestCase):
         self.assertEqual([block.name for block in result.plan.kinds[0].blocks],
                          ["notes"])
         self.assertEqual(result.plan.note, "")
+
+    def test_a_brief_picks_a_block_that_is_not_in_default_blocks(self):
+        kinds = kindslib.Kinds(kindslib.parse_yaml(EXAMPLES))
+        text = ("## Agent brief\nblocks: [decode, interview]\n"
+                "note: Poland/EU remote only. Do not contact the company.")
+        result = kinds.resolve(issue("agent:job-opening", description=text))
+        self.assertTrue(result.ok, result.skip)
+        self.assertEqual([block.name for block in result.plan.kinds[0].blocks],
+                         ["decode", "interview"])
+        self.assertNotIn("interview",
+                         kinds.kinds["agent:job-opening"].default_blocks)
+        self.assertEqual(result.plan.note,
+                         "Poland/EU remote only. Do not contact the company.")
+
+    def test_the_brief_order_wins(self):
+        kinds = kindslib.Kinds(kindslib.parse_yaml(EXAMPLES))
+        text = "## Agent brief\nblocks: [extras, decode]"
+        result = kinds.resolve(issue("agent:job-opening", description=text))
+        self.assertEqual([block.name for block in result.plan.kinds[0].blocks],
+                         ["extras", "decode"])
+
+    def test_linear_escapes_the_brackets_and_the_brief_still_parses(self):
+        # Linear stores `[a, b]` as `\[a, b\]` and adds a blank line after the
+        # heading; the brief must survive that round trip.
+        kinds = kindslib.Kinds(kindslib.parse_yaml(EXAMPLES))
+        text = ("Some context.\n\n## Agent brief\n\nblocks: \\[decode, interview\\]\n"
+                "note: Poland/EU remote only.")
+        result = kinds.resolve(issue("agent:job-opening", description=text))
+        self.assertTrue(result.ok, result.skip)
+        self.assertEqual([block.name for block in result.plan.kinds[0].blocks],
+                         ["decode", "interview"])
+
+    def test_a_brief_block_unknown_to_every_kind_is_never_guessed(self):
+        kinds = kindslib.Kinds(kindslib.parse_yaml(EXAMPLES))
+        text = "## Agent brief\nblocks: [decode, missing]"
+        result = kinds.resolve(issue("agent:job-opening", description=text))
+        self.assertFalse(result.ok)
+        self.assertIn("unknown Block", result.skip)
+        self.assertIn("missing", result.skip)
 
 
 class InvalidFileTest(unittest.TestCase):
@@ -228,6 +432,28 @@ class InvalidFileTest(unittest.TestCase):
         data = self.base()
         data["kinds"]["agent:summarize"]["blocks"]["notes"]["goal"] = "x"
         self.assert_rejected(data, "unknown keys")
+
+    def test_an_outcome_block_without_done_when(self):
+        data = self.base()
+        data["kinds"]["agent:summarize"]["blocks"]["notes"] = {
+            "mode": "outcome", "goal": "A verdict."}
+        self.assert_rejected(data, "has no done_when")
+
+    def test_an_explore_block_without_a_question(self):
+        data = self.base()
+        data["kinds"]["agent:summarize"]["blocks"]["notes"] = {
+            "mode": "explore", "ideas": ["risks"]}
+        self.assert_rejected(data, "has no question")
+
+    def test_an_unknown_defaults_key(self):
+        data = self.base()
+        data["defaults"]["colours"] = ["blue"]
+        self.assert_rejected(data, "defaults has unknown keys")
+
+    def test_an_empty_default_blocks_list(self):
+        data = self.base()
+        data["kinds"]["agent:summarize"]["default_blocks"] = []
+        self.assert_rejected(data, "has no default_blocks")
 
 
 class YamlSubsetTest(unittest.TestCase):
