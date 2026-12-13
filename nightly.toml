@@ -26,7 +26,7 @@ project_id = "b2a1d951-b318-4673-bbb9-c7c67f6ae0e9"
 
 [linear]
 team = "LAG"
-ready_label = "ready-for-agent"
+ready_label = "ready-for-agent" # `agent:dev` is accepted as an alias until the rename (LAG-1292)
 human_label = "ready-for-human"
 todo_state = "Todo"             # where a Stopped Ticket waits for Alex
 done_state = "Done"             # where a Shipped Ticket lands

@@ -727,6 +727,33 @@ class QueueOrderTest(NightCase):
         ]
         self.assertEqual(self.green_night(tickets), ["LAG-1", "LAG-2", "LAG-4", "LAG-3"])
 
+    def queue_for(self, tickets):
+        config = nightly.load_config(str(self.config_path))
+        return nightly.Queue(FakeLinear(tickets), nightly.Registry(str(self.registry_path)),
+                             config.get("linear"))
+
+    def test_agent_dev_alias_selects_the_ticket(self):
+        ranked, skipped = self.queue_for(
+            [ticket("LAG-1", labels=("agent:dev",))]).collect()
+        self.assertEqual([t.identifier for t in ranked], ["LAG-1"])
+        self.assertEqual(skipped, [])
+
+    def test_ready_for_agent_still_selects_the_ticket(self):
+        ranked, skipped = self.queue_for(
+            [ticket("LAG-1", labels=("ready-for-agent",))]).collect()
+        self.assertEqual([t.identifier for t in ranked], ["LAG-1"])
+        self.assertEqual(skipped, [])
+
+    def test_agent_infra_is_not_a_ready_label(self):
+        ranked, skipped = self.queue_for(
+            [ticket("LAG-1", labels=("agent-infra",))]).collect()
+        self.assertEqual(ranked, [])
+        self.assertIn("no ready-for-agent label", skipped[0][1])
+
+    def test_agent_dev_alias_is_worked_like_ready_for_agent(self):
+        self.assertEqual(self.green_night([ticket("LAG-1", labels=("agent:dev",))]),
+                         ["LAG-1"])
+
     def test_parent_waits_for_its_children(self):
         parent = ticket("LAG-1", children=("LAG-2",))
         night = self.make_night([parent], FixedClock(datetime(2026, 12, 13, 0, 1)))

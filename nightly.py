@@ -57,6 +57,9 @@ OPEN_STATES = {"backlog", "unstarted"}       # Backlog or Todo only
 DONE_STATES = {"completed", "canceled"}
 CLOSED_PROJECT_STATES = {"completed", "canceled"}
 REPO_LABEL = "repo:"
+READY_LABEL = "ready-for-agent"
+# `agent:dev` is the new name, accepted as an alias until the Linear rename (LAG-1292, ADR 0001).
+READY_LABEL_ALIASES = ("agent:dev",)
 OFF_LIMITS = {"nightly", "familiar"}     # an agent never works on itself
 DEFAULT_LAUNCH = "ollama launch claude --model {model} --yes -- --permission-mode bypassPermissions -p"
 SOFT_COMMIT_LINES = 100                  # listed in the PR body
@@ -696,7 +699,9 @@ class Queue:
         self.registry = registry
         self.cfg = linear_cfg or {}
         self.team = self.cfg.get("team", "LAG")
-        self.ready = self.cfg.get("ready_label", "ready-for-agent")
+        self.ready = self.cfg.get("ready_label", READY_LABEL)
+        self.ready_labels = (self.ready,) + tuple(
+            name for name in READY_LABEL_ALIASES if name != self.ready)
         self.human = self.cfg.get("human_label", "ready-for-human")
         self.maintenance = self.cfg.get("maintenance_project", "Maintenance & Enablement")
         self.initiative = self.cfg.get("initiative", "Making")
@@ -772,7 +777,7 @@ class Queue:
         if state_type(issue) not in OPEN_STATES:
             return f"state {state_type(issue) or 'unknown'} is not Backlog or Todo"
         labels = label_names(issue)
-        if self.ready not in labels:
+        if not labels.intersection(self.ready_labels):
             return f"no {self.ready} label"
         if self.human in labels:
             return f"has {self.human}"
@@ -1354,7 +1359,9 @@ class Tracker:
         self.dry_run = dry_run
         self.team = self.cfg.get("team", "LAG")
         self.human = self.cfg.get("human_label", "ready-for-human")
-        self.ready = self.cfg.get("ready_label", "ready-for-agent")
+        self.ready = self.cfg.get("ready_label", READY_LABEL)
+        self.ready_labels = (self.ready,) + tuple(
+            name for name in READY_LABEL_ALIASES if name != self.ready)
         self.todo = self.cfg.get("todo_state", "Todo")
         self.done = self.cfg.get("done_state", "Done")
         self._labels = None
@@ -1457,9 +1464,13 @@ class Tracker:
         project = parent_issue.get("project") or {}
         if project.get("id"):
             inputs["projectId"] = project["id"]
-        # The unit must route like its parent: keep the ready label and every
-        # repo: label, which win over the Linear project in the Registry.
-        label_ids = [labels[self.ready]] if labels.get(self.ready) else []
+        # The unit must route like its parent: keep the parent's ready label (either
+        # its old or new name) and every repo: label, which win over the Linear
+        # project in the Registry.
+        parent_labels = {node.get("name") for node in
+                         ((parent_issue.get("labels") or {}).get("nodes") or [])}
+        label_ids = [labels[name] for name in self.ready_labels
+                     if name in parent_labels and labels.get(name)]
         label_ids += [node["id"] for node in
                       ((parent_issue.get("labels") or {}).get("nodes") or [])
                       if str(node.get("name") or "").startswith(REPO_LABEL)
