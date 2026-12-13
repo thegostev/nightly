@@ -3,39 +3,52 @@
 Nightly is Alex's overnight developer. Every night at 00:01 an Apple Shortcut starts
 it in one Rex session. It asks Linear for the best ready Ticket, works it in a fresh
 work copy with Claude Code headless on Ollama, runs the repo's Gates, and opens a green
-PR. Then it takes the next Ticket. **M2 stops at the PR: nothing is merged.**
+PR. Then it takes the next Ticket. **M4 still stops at the PR: nothing is merged.**
+Merge, deploy and the prod Smoke test are M3; until then Nightly reports a green PR as
+Shipped and closes a split parent when all its Sub-tickets have green PRs.
 
 <img width="2048" height="2048" alt="Gemini_Generated_Image_acsxe9acsxe9acsx" src="https://github.com/user-attachments/assets/a8d24031-8a40-4b1e-8d7b-6e79999cdb01" />
 
 It is Familiar's sibling. Familiar reacts to a delegated Ticket and stops at a draft PR.
 Nightly picks its own Tickets on a schedule.
 
-## M2 flow
+## M4 flow
 
 ```
 Shortcut (00:01) -> bin/start.sh -> rex new nightly-MMDD --keep-open -> nightly.py
   window:    start/end from nightly.toml; no new Attempt with < 45 min left
+  quota:     /api/balance before every Attempt; weekly usage past the cap ends the Night
   pick:      ask Linear before every Attempt (no local queue)
              team LAG, ready-for-agent, Backlog/Todo, no ready-for-human,
              not delegated, no open blockers, no open children
-             rank by Tier (Maintenance; open Making; closed Making; other),
+             Paused Tickets first (found by the <!-- nightly:paused --> comment),
+             then Tier (Maintenance; open Making; closed Making; other),
              then Linear priority (none last), then oldest
   route:     repo:<name> label first, then Linear project -> Heim/agents/repos.toml
              unroutable Ticket: one comment naming the missing repo: label
   work:      fresh worktree from origin/main on nightly/<id>-<slug>
+             Paused Ticket: a fresh worktree from its pushed branch + Handoff
   engine:    ollama launch claude ... --settings <deny list> --max-turns 150
              --append-system-prompt <shared rules + Stack guide> -p <prompt>
+  pause:     quota out or 06:00 mid-Attempt -> push the branch, post the Pause marker,
+             wait for the balance reset (or retry every 10 min), resume it first
+  split:     PR-size Gate refuses or the model says NIGHTLY_SPLIT:
+             at most 5 Sub-tickets under the parent, worked the same Night
   gates:     commits exist, no uncommitted tracked changes, protected paths,
              PR <= max_changed_lines, each commit <= 200 counted lines,
              a test change unless docs only, repo checks (2 fix rounds)
   ship:      push the branch, gh pr create "Fixes LAG-n: ...", wait for green CI
+             a Shipped marker comment; a split parent moves to Done when all children ship
   stopped:   draft PR, ready-for-human, Todo and a comment with the reason
-  brake:     3 Stopped Attempts in a row end the Night with exit code 1
+  brake:     3 Stopped Attempts in a row (or weekly quota past the cap) end the Night
+  report:    one project update on the Linear project Nightly: Shipped, Stopped,
+             Paused, Split and Skipped with links, Runs, quota waits, weekly usage
   repeat:    next Ticket until the queue is empty, the Night ends, or < 45 min left
 ```
 
-`--dry-run` does everything except push and Linear writes. `--pick-only` prints the
-ranked queue with each Tier and every skip reason. `--issue LAG-n` runs one Ticket by hand.
+`--dry-run` does everything except push and Linear writes, and prints the Night report.
+`--pick-only` prints the ranked queue (Paused Tickets first) with every skip reason.
+`--issue LAG-n` runs one Ticket by hand.
 
 ## Files
 
@@ -45,7 +58,8 @@ ranked queue with each Tier and every skip reason. `--issue LAG-n` runs one Tick
 | `nightly.toml` | Night settings, model and launch line, Gate limits. No repo list |
 | `nightly.env.example` | Copy to `~/.secrets/nightly.env` |
 | `bin/start.sh` | Host + lock check, then one Rex session. The Shortcut calls only this |
-| `tests/` | A whole Night in-process: fake Linear, fake engine, bare git origin, fake gh, fake clock |
+| `tests/` | A whole Night in-process: fake Linear, fake engine, bare git origin, fake gh, fake quota, fake clock |
+| `tests/fixtures/` | The real `/api/balance` response and the documented quota-out text |
 
 Repos and their Gates live in the shared Registry, `Heim/agents/repos.toml`, outside
 this repo and outside every work copy. Docs, ADRs and CONTEXT.md live one folder up,
@@ -105,7 +119,8 @@ that copy.
 | Stale work copies | `git -C <repo> worktree list`, then `git worktree remove --force <path>` |
 
 Exit codes of the Night (read with `rex wait`): **0** Night done, **1** ended by the
-Brake (M2+), **2** setup error (host, lock, secrets, Registry, Rex).
+Brake (3 Stopped in a row, or weekly quota past the cap), **2** setup error (host, lock,
+secrets, Registry, Rex).
 
 ## Tests
 
@@ -114,13 +129,18 @@ python3.13 -m unittest discover -s tests -v
 ```
 
 The tests run a whole Night in-process with fakes at the edges only. They assert
-outcomes: what reached the bare origin, which PRs the fake `gh` saw, what the Night
-logged. No Ollama, Linear or GitHub call is made.
+outcomes: what reached the bare origin, which PRs the fake `gh` saw, what Linear holds,
+what the Night report says. No Ollama, Linear or GitHub call is made.
 
-## Not in M2
+`tests/fixtures/balance-legacy.json` is a real `/api/balance` response. Pause detection
+also reads that endpoint after an engine error, so it does not rely on the error text
+alone. `tests/fixtures/quota_out.txt` records the documented 429 shape; the trial Night
+still has to capture the real quota-out text from Claude Code.
 
-- No merge, deploy, Smoke test or Linear Done (M3).
-- No Quota Pause or Night report (M4).
-- No Sub-ticket splitting or Paused-first resume (M4/M5).
+## Not in M4
+
+- No merge, deploy or Smoke test (M3). A green PR is reported as Shipped; a split
+  parent is moved to Done when all its Sub-tickets have green PRs. Individual Tickets
+  are not moved to Done until M3 merges them.
 - A Stopped Ticket is not retried that Night: it gets `ready-for-human`, moves to Todo
   and is skipped by the next Queue query.

@@ -6,9 +6,22 @@ registry = "~/Documents/Obsidian/Heim/agents/repos.toml"
 
 [night]
 start = "00:01"                 # when the Night may start
-end = "06:00"                   # when it stops; an Attempt still running is left to finish (M4 Pauses it)
+end = "06:00"                   # when it stops; an Attempt still running Pauses
 min_start_minutes = 45          # no new Attempt starts with less time than this left
 brake_count = 3                 # Stopped Attempts in a row end the Night (exit 1)
+
+[quota]
+# The local Ollama server proxies the authenticated balance request.
+url = "http://localhost:11434/api/balance"
+weekly_cap_pct = 70             # the Night ends (exit 1) once weekly usage passes this
+retry_minutes = 10              # retry interval when the reset time is unknown
+
+[splitting]
+max_subtickets = 5              # at most this many Sub-tickets per Ticket, one level deep
+
+[report]
+# Linear project Nightly; the Night report is posted there as a project update.
+project_id = "b2a1d951-b318-4673-bbb9-c7c67f6ae0e9"
 
 [linear]
 team = "LAG"
