@@ -8,17 +8,22 @@ registry = "~/Documents/Obsidian/Heim/agents/repos.toml"
 start = "00:01"                 # when the Night may start
 end = "06:00"                   # when it stops; an Attempt still running is left to finish (M4 Pauses it)
 min_start_minutes = 45          # no new Attempt starts with less time than this left
+brake_count = 3                 # Stopped Attempts in a row end the Night (exit 1)
 
 [linear]
 team = "LAG"
 ready_label = "ready-for-agent"
 human_label = "ready-for-human"
+todo_state = "Todo"             # where a Stopped Ticket waits for Alex
+maintenance_project = "Maintenance & Enablement"   # Tier 1
+initiative = "Making"           # Tiers 2 and 3
 
 [engine]
 model = "deepseek-v4.1-flash:cloud"
-# The whole launch line is config: `{model}` is filled in. Nightly appends the prompt.
+# The whole launch line is config: `{model}` is filled in. Nightly appends the prompt,
+# the shared Guides and the deny-list settings file.
 launch = "ollama launch claude --model {model} --yes -- --permission-mode bypassPermissions -p"
-turn_cap = 150                  # used by the Attempt caps in M2
+turn_cap = 150                  # Claude Code --max-turns per Attempt
 time_cap_minutes = 90           # kill one Attempt after this long
 
 [gates]
@@ -34,3 +39,6 @@ ci_fix_rounds = 1
 work_root = "~/nightly-work"
 log_dir = "~/Library/Logs/nightly"
 lock = "~/Library/Application Support/nightly/lock"
+# Shared with Familiar: rules.md and one Guide per language, next to the Registry.
+guides = "~/Documents/Obsidian/Heim/agents/guides"
+claude_settings = "~/Library/Application Support/nightly/claude-settings.json"
