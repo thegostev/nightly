@@ -2,17 +2,17 @@
 
 Nightly is Alex's overnight developer. Every night at 00:01 an Apple Shortcut starts
 it in one Rex session. It asks Linear for the best ready Ticket, works it in a fresh
-work copy with Claude Code headless on Ollama, runs the repo's Gates, and opens a green
-PR. Then it takes the next Ticket. **M4 still stops at the PR: nothing is merged.**
-Merge, deploy and the prod Smoke test are M3; until then Nightly reports a green PR as
-Shipped and closes a split parent when all its Sub-tickets have green PRs.
+work copy with Claude Code headless on Ollama, runs the repo's Gates, opens a PR, and
+then - when the Registry allows it - rebases, waits for CI, squash-merges, deploys,
+runs the prod Smoke test and moves the Ticket to Done. Then it takes the next Ticket.
+A repo without a Smoke test stops at a green PR.
 
 <img width="2048" height="2048" alt="Gemini_Generated_Image_acsxe9acsxe9acsx" src="https://github.com/user-attachments/assets/a8d24031-8a40-4b1e-8d7b-6e79999cdb01" />
 
 It is Familiar's sibling. Familiar reacts to a delegated Ticket and stops at a draft PR.
 Nightly picks its own Tickets on a schedule.
 
-## M4 flow
+## M3 flow
 
 ```
 Shortcut (00:01) -> bin/start.sh -> rex new nightly-MMDD --keep-open -> nightly.py
@@ -38,7 +38,13 @@ Shortcut (00:01) -> bin/start.sh -> rex new nightly-MMDD --keep-open -> nightly.
              PR <= max_changed_lines, each commit <= 200 counted lines,
              a test change unless docs only, repo checks (2 fix rounds)
   ship:      push the branch, gh pr create "Fixes LAG-n: ...", wait for green CI
-             a Shipped marker comment; a split parent moves to Done when all children ship
+             rebase on main, rerun checks and CI, then squash-merge the PR
+             deploy, Smoke test with retries, optional acceptance command
+             merged -> Ticket Done with a Shipped comment linking the PR
+             no Smoke test or auto_merge off -> green PR, comment, no merge
+  rollback:  a failed Smoke test after merge: revert PR at once, redeploy, Smoke
+             again, report both results; that repo is skipped for the Night
+             a second rollback in the same Night ends the Night (exit 1)
   stopped:   draft PR, ready-for-human, Todo and a comment with the reason
   brake:     3 Stopped Attempts in a row (or weekly quota past the cap) end the Night
   report:    one project update on the Linear project Nightly: Shipped, Stopped,
@@ -119,8 +125,8 @@ that copy.
 | Stale work copies | `git -C <repo> worktree list`, then `git worktree remove --force <path>` |
 
 Exit codes of the Night (read with `rex wait`): **0** Night done, **1** ended by the
-Brake (3 Stopped in a row, or weekly quota past the cap), **2** setup error (host, lock,
-secrets, Registry, Rex).
+Brake (3 Stopped in a row, a second rollback, or weekly quota past the cap), **2** setup
+error (host, lock, secrets, Registry, Rex).
 
 ## Tests
 
@@ -137,10 +143,11 @@ also reads that endpoint after an engine error, so it does not rely on the error
 alone. `tests/fixtures/quota_out.txt` records the documented 429 shape; the trial Night
 still has to capture the real quota-out text from Claude Code.
 
-## Not in M4
+## Not in Nightly yet
 
-- No merge, deploy or Smoke test (M3). A green PR is reported as Shipped; a split
-  parent is moved to Done when all its Sub-tickets have green PRs. Individual Tickets
-  are not moved to Done until M3 merges them.
+- No parallel Attempts, no model-resolved merge conflicts, no daily run (all out of
+  scope in the spec).
+- No repo has a Smoke test yet. Until one does, Nightly stops at a green PR there and
+  never merges. The deploy and Smoke commands are read from each repo's Registry entry.
 - A Stopped Ticket is not retried that Night: it gets `ready-for-human`, moves to Todo
   and is skipped by the next Queue query.
