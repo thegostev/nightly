@@ -274,6 +274,8 @@ if resumed:
     note("handoff %s" % ident)
 if resumed and mode in ("", "quota"):
     mode = "resume"
+if mode == "" and "is not ready to ship:" in prompt:
+    mode = "fix"
 if mode == "fail":
     print("the model crashed")
     sys.exit(1)
@@ -288,6 +290,8 @@ if mode == "dirty":
     sys.exit(0)
 if mode == "docs":
     write("docs/note.md", "# Note\\n")
+elif mode == "fix":
+    write("fix_%d.py" % time.time_ns(), "print('fixed')\\n")
 elif mode == "resume":
     write("app.py", "print('continued')\\n")
     write("tests/test_impl.py", "def test_ok(): pass\\n")
@@ -329,12 +333,34 @@ note("end %s %s" % (ident, os.getcwd()))
 """
 
 GH = """#!/usr/bin/env python3
-import json, os, sys
+import json, os, subprocess, sys, tempfile, time
 args = sys.argv[1:]
 log = os.environ["FAKE_GH_LOG"]
 lines = open(log).read().splitlines() if os.path.exists(log) else []
 with open(log, "a") as fh:
     fh.write(json.dumps(args) + "\\n")
+
+def run_git(cwd, *cmd):
+    env = dict(os.environ)
+    env.update({"GIT_AUTHOR_NAME": "gh", "GIT_AUTHOR_EMAIL": "gh@test",
+                "GIT_COMMITTER_NAME": "gh", "GIT_COMMITTER_EMAIL": "gh@test"})
+    subprocess.run(["git", *cmd], cwd=cwd, check=True, capture_output=True,
+                   text=True, env=env)
+
+def push_main(path, content, message):
+    origin = os.environ["FAKE_ORIGIN"]
+    folder = tempfile.mkdtemp(prefix="gh-main-")
+    target = os.path.join(folder, "repo")
+    run_git(folder, "clone", "-q", origin, target)
+    run_git(target, "checkout", "main")
+    full = os.path.join(target, path)
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    with open(full, "w") as fh:
+        fh.write(content)
+    run_git(target, "add", "-A")
+    run_git(target, "commit", "-m", message)
+    run_git(target, "push", "origin", "main")
+
 if args[:2] == ["pr", "create"]:
     number = sum(1 for line in lines if '"pr", "create"' in line) + 1
     print("https://github.com/x/demo/pull/%d" % number)
@@ -346,7 +372,33 @@ if args[:2] == ["pr", "view"]:
         sys.exit(0)
     sys.exit(1)
 if args[:2] == ["pr", "checks"]:
+    move = os.environ.get("FAKE_GH_MOVE_MAIN")
+    flag = log + ".moved"
+    if move and not os.path.exists(flag):
+        open(flag, "w").write("1")
+        if move == "conflict":
+            push_main("app.py", "print('main moved')\\n", "main moved")
+        else:
+            push_main("main.txt", "moved\\n", "main moved")
+    pause = os.environ.get("FAKE_GH_CHECKS_SLEEP")
+    if pause:
+        time.sleep(float(pause))
     sys.exit(1 if os.environ.get("FAKE_GH_CHECKS") == "fail" else 0)
+if args[:2] == ["pr", "merge"]:
+    branch = args[2]
+    origin = os.environ["FAKE_ORIGIN"]
+    folder = tempfile.mkdtemp(prefix="gh-merge-")
+    target = os.path.join(folder, "repo")
+    run_git(folder, "clone", "-q", origin, target)
+    run_git(target, "checkout", "main")
+    run_git(target, "merge", "--squash", "origin/" + branch)
+    run_git(target, "commit", "-m", "squash " + branch)
+    run_git(target, "push", "origin", "main")
+    if "--delete-branch" in args:
+        subprocess.run(["git", "--git-dir", origin, "branch", "-D", branch],
+                       capture_output=True, text=True)
+    print("merged " + branch)
+    sys.exit(0)
 sys.exit(0)
 """
 
@@ -380,9 +432,11 @@ class NightCase(unittest.TestCase):
         os.environ["FAKE_ENGINE_LOG"] = str(self.engine_log)
         os.environ["FAKE_ENGINE_SETTINGS_LOG"] = str(self.settings_log)
         os.environ["FAKE_GH_LOG"] = str(self.gh_log)
+        os.environ["FAKE_ORIGIN"] = str(self.origin)
         os.environ["FAKE_QUOTA_OUT"] = str(ROOT / "tests" / "fixtures" / "quota_out.txt")
         for key in ("FAKE_ENGINE_MODE", "FAKE_ENGINE_MODES", "FAKE_GH_CHECKS",
-                    "FAKE_SPLIT_JSON", "FAKE_GH_EXISTING"):
+                    "FAKE_SPLIT_JSON", "FAKE_GH_EXISTING", "FAKE_GH_MOVE_MAIN",
+                    "FAKE_GH_CHECKS_SLEEP"):
             os.environ.pop(key, None)
         self.addCleanup(self.restore_env)
         self.logs = []
@@ -391,7 +445,9 @@ class NightCase(unittest.TestCase):
         os.environ["PATH"] = self.old_path
         for key in ("FAKE_ENGINE_LOG", "FAKE_ENGINE_SETTINGS_LOG", "FAKE_GH_LOG",
                     "FAKE_ENGINE_MODE", "FAKE_ENGINE_MODES", "FAKE_GH_CHECKS",
-                    "FAKE_QUOTA_OUT", "FAKE_SPLIT_JSON", "FAKE_GH_EXISTING"):
+                    "FAKE_QUOTA_OUT", "FAKE_SPLIT_JSON", "FAKE_GH_EXISTING",
+                    "FAKE_GH_MOVE_MAIN", "FAKE_GH_CHECKS_SLEEP",
+                    "FAKE_ORIGIN"):
             os.environ.pop(key, None)
 
     def write_script(self, name, body):
@@ -414,7 +470,10 @@ class NightCase(unittest.TestCase):
         git(self.src, "push", "-u", "origin", "main")
         git(self.src, "remote", "set-head", "origin", "main")
 
-    def write_registry(self, limit=300, path=None):
+    def write_registry(self, limit=300, path=None, auto_merge=False, smoke=(),
+                       deploy="", acceptance="", smoke_retries=2,
+                       smoke_wait_s=0, require_ci=True, extra=""):
+        smoke_value = "[" + ", ".join(json.dumps(item) for item in smoke) + "]"
         self.registry_path.write_text(
             f"""[repos.demo]
 path = {json.dumps(path or str(self.src))}
@@ -422,11 +481,18 @@ github = "x/demo"
 linear_projects = ["abc123"]
 checks = {{ tests = "true" }}
 max_changed_lines = {limit}
-require_ci = true
+require_ci = {json.dumps(bool(require_ci))}
+auto_merge = {json.dumps(bool(auto_merge))}
+deploy = {json.dumps(deploy)}
+smoke = {smoke_value}
+smoke_retries = {smoke_retries}
+smoke_wait_s = {smoke_wait_s}
+acceptance = {json.dumps(acceptance)}
+{extra}
 """)
 
     def write_config(self, brake=3, time_cap=0.05, min_start=45, end="06:00",
-                     max_subs=5):
+                     max_subs=5, ci_fix_rounds=0, ci_timeout=5):
         self.config_path.write_text(
             f"""registry = {json.dumps(str(self.registry_path))}
 
@@ -467,8 +533,8 @@ fix_rounds = 2
 max_changed_lines = 300
 
 [github]
-ci_timeout_minutes = 5
-ci_fix_rounds = 0
+ci_timeout_minutes = {ci_timeout}
+ci_fix_rounds = {ci_fix_rounds}
 
 [paths]
 work_root = {json.dumps(str(self.work_root))}
@@ -520,6 +586,17 @@ claude_settings = {json.dumps(str(self.tmp / "claude-settings.json"))}
     def engine_starts(self):
         return [line.split()[1] for line in self.engine_lines()
                 if line.startswith("start ")]
+
+    def origin_file(self, path, ref="main"):
+        return subprocess.run(
+            ["git", "--git-dir", str(self.origin), "show", f"{ref}:{path}"],
+            check=True, capture_output=True, text=True).stdout
+
+    def origin_has(self, path, ref="main"):
+        result = subprocess.run(
+            ["git", "--git-dir", str(self.origin), "cat-file", "-e", f"{ref}:{path}"],
+            capture_output=True, text=True)
+        return result.returncode == 0
 
 
 class TwoTicketsTest(NightCase):
@@ -1331,6 +1408,245 @@ class SplitTest(NightCase):
                                 AdvancingClock(datetime(2026, 12, 13, 0, 1)))
         self.assertEqual(night.run(), 0)
         self.assertEqual(self.linear.created, ["LAG-100", "LAG-101"])
+
+
+class SelfMergeTest(NightCase):
+    """M3: a green PR goes to prod when the Registry allows it (ADR 0003)."""
+
+    def test_auto_merge_and_smoke_take_the_change_to_prod_and_done(self):
+        self.write_registry(auto_merge=True, smoke=["true"], deploy="true")
+        night = self.make_night([ticket("LAG-1")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+
+        self.assertIn("changed", self.origin_file("app.py"))
+        merges = [call for call in self.gh_calls() if call[:2] == ["pr", "merge"]]
+        self.assertEqual(len(merges), 1)
+        self.assertIn("--squash", merges[0])
+        updates = [write for write in self.linear.writes
+                   if write[0] == "update" and write[1] == "LAG-1"]
+        self.assertTrue(any(write[2] == "st-done" for write in updates))
+        shipped = [body for body in self.comments_on("LAG-1")
+                   if nightly.SHIPPED_MARKER in body]
+        self.assertEqual(len(shipped), 1)
+        self.assertIn("pull/1", shipped[0])
+        self.assertIn("Merged, deployed", shipped[0])
+        self.assertIn("**Shipped (1)**", self.project_updates()[0][1])
+
+    def test_a_repo_without_a_smoke_test_stops_at_the_green_pr(self):
+        self.write_registry(auto_merge=True, smoke=[])
+        night = self.make_night([ticket("LAG-1")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+
+        self.assertEqual([call for call in self.gh_calls()
+                          if call[:2] == ["pr", "merge"]], [])
+        self.assertTrue(any("not merged" in body
+                            for body in self.comments_on("LAG-1")))
+        updates = [write for write in self.linear.writes
+                   if write[0] == "update" and write[1] == "LAG-1"]
+        self.assertFalse(any(write[2] == "st-done" for write in updates))
+
+    def test_main_moved_during_the_attempt_rebases_and_rechecks(self):
+        os.environ["FAKE_GH_MOVE_MAIN"] = "1"
+        self.write_registry(auto_merge=True, smoke=["true"])
+        night = self.make_night([ticket("LAG-1")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+
+        checks = [call for call in self.gh_calls() if call[:2] == ["pr", "checks"]]
+        self.assertEqual(len(checks), 2)          # before and after the rebase
+        self.assertIn("moved", self.origin_file("main.txt"))
+        self.assertIn("changed", self.origin_file("app.py"))
+        self.assertEqual(len([call for call in self.gh_calls()
+                              if call[:2] == ["pr", "merge"]]), 1)
+
+    def test_a_rebase_conflict_stops_without_a_merge(self):
+        os.environ["FAKE_GH_MOVE_MAIN"] = "conflict"
+        self.write_registry(auto_merge=True, smoke=["true"])
+        night = self.make_night([ticket("LAG-1")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+
+        self.assertEqual([call for call in self.gh_calls()
+                          if call[:2] == ["pr", "merge"]], [])
+        self.assertTrue(any("rebase conflict" in body
+                            for body in self.comments_on("LAG-1")))
+        updates = [write for write in self.linear.writes
+                   if write[0] == "update" and write[1] == "LAG-1"]
+        self.assertEqual(updates[-1][2], "st-todo")
+        self.assertIn("lbl-human", updates[-1][3])
+        self.assertIn("main moved", self.origin_file("app.py"))
+
+    def test_ci_failure_gets_one_fix_round_then_stops(self):
+        os.environ["FAKE_GH_CHECKS"] = "fail"
+        self.write_registry(auto_merge=True, smoke=["true"])
+        self.write_config(ci_fix_rounds=1)
+        night = self.make_night([ticket("LAG-1")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+
+        self.assertEqual(self.engine_starts(), ["LAG-1", "LAG-1"])
+        self.assertEqual([call for call in self.gh_calls()
+                          if call[:2] == ["pr", "merge"]], [])
+        self.assertTrue(any("CI failed" in body for body in self.comments_on("LAG-1")))
+
+    def test_a_repo_without_ci_skips_the_checks_wait(self):
+        self.write_registry(auto_merge=True, smoke=["true"], require_ci=False)
+        night = self.make_night([ticket("LAG-1")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+
+        self.assertEqual([call for call in self.gh_calls()
+                          if call[:2] == ["pr", "checks"]], [])
+        self.assertEqual(len([call for call in self.gh_calls()
+                              if call[:2] == ["pr", "merge"]]), 1)
+
+    def test_a_ci_timeout_stops_the_attempt(self):
+        os.environ["FAKE_GH_CHECKS_SLEEP"] = "2"
+        self.write_registry(auto_merge=True, smoke=["true"])
+        self.write_config(ci_fix_rounds=0, ci_timeout=0.001)
+        night = self.make_night([ticket("LAG-1")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+
+        self.assertEqual([call for call in self.gh_calls()
+                          if call[:2] == ["pr", "merge"]], [])
+        self.assertTrue(any("timed out" in body for body in self.comments_on("LAG-1")))
+
+    def test_smoke_retries_and_acceptance_after_the_smoke_test(self):
+        marker = self.tmp / "smoke-ok"
+        smoke = self.write_script("smoke", f"""#!/bin/sh
+if [ ! -f {shlex.quote(str(marker))} ]; then
+  touch {shlex.quote(str(marker))}
+  echo first try failed
+  exit 1
+fi
+echo smoke ok
+""")
+        acceptance_log = self.tmp / "acceptance.log"
+        acceptance = f"echo acceptance >> {shlex.quote(str(acceptance_log))}"
+        self.write_registry(auto_merge=True, smoke=[str(smoke)],
+                            acceptance=acceptance, smoke_retries=2,
+                            smoke_wait_s=0)
+        night = self.make_night([ticket("LAG-1")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+
+        self.assertTrue(acceptance_log.exists())
+        self.assertIn("acceptance", acceptance_log.read_text())
+        updates = [write for write in self.linear.writes
+                   if write[0] == "update" and write[1] == "LAG-1"]
+        self.assertTrue(any(write[2] == "st-done" for write in updates))
+        self.assertTrue(any("Smoke test failed; retry 1/2" in line
+                            for line in self.logs))
+
+    def test_the_pr_title_names_the_ticket(self):
+        self.write_registry(auto_merge=True, smoke=["true"])
+        night = self.make_night([ticket("LAG-1", "Do the thing")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+        create = self.pr_creates()[0]
+        self.assertEqual(create[create.index("--title") + 1],
+                         "Fixes LAG-1: Do the thing")
+
+
+class RollbackTest(NightCase):
+    """M3: a failed Smoke test after merge reverts, redeploys and skips the repo."""
+
+    def failing_then_healthy_smoke(self):
+        marker = self.tmp / "first-smoke"
+        return self.write_script("smoke_once", f"""#!/bin/sh
+if [ ! -f {shlex.quote(str(marker))} ]; then
+  touch {shlex.quote(str(marker))}
+  echo prod is broken
+  exit 1
+fi
+echo prod is fine
+""")
+
+    def test_a_failed_smoke_reverts_redeploys_and_stops_the_ticket(self):
+        deploy_log = self.tmp / "deploy.log"
+        smoke = self.failing_then_healthy_smoke()
+        self.write_registry(auto_merge=True, smoke=[str(smoke)],
+                            deploy=f"echo deploy >> {shlex.quote(str(deploy_log))}",
+                            smoke_retries=0, smoke_wait_s=0)
+        night = self.make_night([ticket("LAG-1")],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+
+        merges = [call for call in self.gh_calls() if call[:2] == ["pr", "merge"]]
+        self.assertEqual(len(merges), 2)          # the change and the revert
+        self.assertIn("print('hi')", self.origin_file("app.py"))
+        self.assertEqual(deploy_log.read_text().count("deploy"), 2)
+        updates = [write for write in self.linear.writes
+                   if write[0] == "update" and write[1] == "LAG-1"]
+        self.assertEqual(updates[-1][2], "st-todo")
+        self.assertIn("lbl-human", updates[-1][3])
+        self.assertFalse(any(write[2] == "st-done" for write in updates))
+        bodies = " ".join(self.comments_on("LAG-1"))
+        self.assertIn("Smoke test failed", bodies)
+        self.assertIn("after the revert passed", bodies)
+        self.assertTrue(any("rolled back" in line for line in self.logs))
+
+    def test_after_a_rollback_that_repo_is_skipped_and_another_repo_works(self):
+        smoke = self.failing_then_healthy_smoke()
+        extra = f"""
+[repos.other]
+path = {json.dumps(str(self.src))}
+github = "x/other"
+linear_projects = ["def456"]
+checks = {{ tests = "true" }}
+max_changed_lines = 300
+require_ci = true
+auto_merge = true
+deploy = ""
+smoke = ["true"]
+smoke_retries = 0
+smoke_wait_s = 0
+acceptance = ""
+"""
+        self.write_registry(auto_merge=True, smoke=[str(smoke)],
+                            smoke_retries=0, smoke_wait_s=0, extra=extra)
+        tickets = [ticket("LAG-1", created="2026-11-01T00:00:00Z"),
+                   ticket("LAG-2", created="2026-11-02T00:00:00Z"),
+                   ticket("LAG-3", created="2026-11-03T00:00:00Z", slug="def456")]
+        night = self.make_night(tickets, AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+
+        self.assertEqual(self.engine_starts(), ["LAG-1", "LAG-3"])
+        self.assertTrue(any("repo demo rolled back" in line for line in self.logs))
+        done = [write for write in self.linear.writes
+                if write[0] == "update" and write[1] == "LAG-3" and write[2] == "st-done"]
+        self.assertEqual(len(done), 1)
+
+    def test_a_second_rollback_ends_the_night_with_exit_1(self):
+        extra = f"""
+[repos.other]
+path = {json.dumps(str(self.src))}
+github = "x/other"
+linear_projects = ["def456"]
+checks = {{ tests = "true" }}
+max_changed_lines = 300
+require_ci = true
+auto_merge = true
+deploy = ""
+smoke = ["false"]
+smoke_retries = 0
+smoke_wait_s = 0
+acceptance = ""
+"""
+        self.write_registry(auto_merge=True, smoke=["false"],
+                            smoke_retries=0, smoke_wait_s=0, extra=extra)
+        tickets = [ticket("LAG-1", created="2026-11-01T00:00:00Z"),
+                   ticket("LAG-2", created="2026-11-02T00:00:00Z", slug="def456")]
+        night = self.make_night(tickets, AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 1)
+
+        self.assertEqual(self.engine_starts(), ["LAG-1", "LAG-2"])
+        self.assertTrue(any("second rollback" in line for line in self.logs))
+        report = self.project_updates()[0][1]
+        self.assertIn("a second rollback in the same Night", report)
 
 
 class NightReportTest(NightCase):

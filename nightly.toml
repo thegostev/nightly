@@ -28,6 +28,7 @@ team = "LAG"
 ready_label = "ready-for-agent"
 human_label = "ready-for-human"
 todo_state = "Todo"             # where a Stopped Ticket waits for Alex
+done_state = "Done"             # where a Shipped Ticket lands
 maintenance_project = "Maintenance & Enablement"   # Tier 1
 initiative = "Making"           # Tiers 2 and 3
 

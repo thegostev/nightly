@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Nightly v2 (M4) - work ready Linear Tickets overnight, resume Pauses, split big
-Tickets, and leave one Night report in the morning.
+"""Nightly v2 (M3) - work ready Linear Tickets overnight, ship them to prod, resume
+Pauses, split big Tickets, and leave one Night report in the morning.
 
 Flow:
   bin/start.sh -> one Rex session `nightly-MMDD` -> this supervisor
@@ -13,8 +13,10 @@ Flow:
   -> a Ticket too big for one PR is split into at most 5 Sub-tickets
   -> Gates: commits, per-commit size, protected paths, PR size, a test change
   -> pushes the branch, opens a PR (draft when Stopped), waits for green CI
+  -> rebases on main, rechecks, squash-merges, deploys and runs the Smoke test
+  -> a failed Smoke test reverts, redeploys and skips that repo for the Night
   -> Stopped writes `ready-for-human`, Todo and a comment; 3 in a row end the Night
-  -> the Night ends early when weekly Ollama usage passes the cap
+  -> the Night ends early on a second rollback or weekly usage past the cap
   -> one Night report (a project update on Linear) says what happened.
 
 Standard library only (Python 3.11+ for tomllib).
@@ -64,6 +66,8 @@ SPLIT_MARKER = "<!-- nightly:split -->"
 PARENT_CLOSED_MARKER = "<!-- nightly:parent-closed -->"
 SPLIT_SIGNAL = "NIGHTLY_SPLIT:"
 DEFAULT_BALANCE_URL = "http://localhost:11434/api/balance"
+DEFAULT_SMOKE_RETRIES = 2                # retries after the first Smoke test try
+DEFAULT_SMOKE_WAIT = 10                  # seconds between Smoke test tries
 QUOTA_OUT = re.compile(
     r"(?:^|\D)429(?:\D|$)|too many requests|usage limit|quota exceeded|"
     r"rate limit|insufficient credit|out of credits", re.I)
@@ -1097,7 +1101,29 @@ class Gates:
         return GateResult(ok, "" if ok else "checks failed", out, oversized)
 
 
-# ---------- Shipping: push, PR, CI ----------
+# ---------- Shipping: push, PR, CI, merge ----------
+
+def smoke_commands(entry):
+    """The repo's Smoke test commands from the Registry; [] when it has none."""
+    value = (entry or {}).get("smoke") or []
+    if isinstance(value, str):
+        value = [value]
+    return [str(command) for command in value if str(command).strip()]
+
+
+def can_merge(entry):
+    """A repo is merged only with auto_merge and a Smoke test (ADR 0003)."""
+    return bool((entry or {}).get("auto_merge")) and bool(smoke_commands(entry))
+
+
+def smoke_reason(results, n=500):
+    """The last failing Smoke test command and output, for Linear and logs."""
+    failures = [(command, output) for command, ok, output in results if not ok]
+    if not failures:
+        return "unknown failure"
+    command, output = failures[-1]
+    return f"{command}: {clip(output, n)}"
+
 
 @dataclass
 class PrResult:
@@ -1142,6 +1168,12 @@ class GitHub:
             return True, out
         return False, out
 
+    def merge(self, wc, ref):
+        """Squash-merge the PR; (ok, output). The branch is left for Alex to prune."""
+        code, out = run(["gh", "pr", "merge", ref, "--squash"],
+                        wc.path, timeout=300)
+        return code == 0, out
+
 
 class Tracker:
     """Every Linear write: comments, labels and state. Reads ids once per Night."""
@@ -1184,7 +1216,7 @@ class Tracker:
             return False
         return self.comment(issue, body)
 
-    def stopped(self, issue, reason, pr_url=""):
+    def stopped(self, issue, reason, pr_url="", draft=True):
         """The one Stopped outcome: ready-for-human, Todo, and a comment with the reason."""
         if self.dry_run:
             return
@@ -1194,20 +1226,34 @@ class Tracker:
         if labels.get(self.human):
             current.append(labels[self.human])
         body = f"Nightly stopped this Ticket: {reason}"
-        if pr_url:
+        if pr_url and draft:
             body += f"\n\nThe work is kept in draft PR {pr_url}."
+        elif pr_url:
+            body += f"\n\nSee PR {pr_url}."
         else:
             body += "\n\nNo change was pushed."
         self.linear.update_issue(issue["id"], state_id=states.get(self.todo),
                                  label_ids=list(dict.fromkeys(current)))
         self.comment(issue, body)
 
-    def shipped(self, issue, pr_url):
-        """A Shipped marker comment. Until M3 ships merges, a green PR is the success."""
+    def shipped(self, issue, pr_url, done=False, note=""):
+        """A Shipped comment; a merged Ticket also moves to Done."""
         if self.dry_run:
             return False
-        return self.comment(
-            issue, f"{SHIPPED_MARKER}\nNightly shipped this Ticket: {pr_url}")
+        body = f"{SHIPPED_MARKER}\nNightly shipped this Ticket: {pr_url}"
+        if note:
+            body += f"\n\n{note}"
+        elif done:
+            body += "\n\nMerged, deployed and Smoke-tested on prod."
+        else:
+            body += ("\n\nThe PR is green but not merged: this repo has no Smoke test "
+                     "or auto_merge is off.")
+        if done:
+            _labels, states = self.meta()
+            done_id = states.get(self.done)
+            if done_id:
+                self.linear.update_issue(issue["id"], state_id=done_id)
+        return self.comment(issue, body)
 
     def split(self, parent_issue, specs):
         """Create Sub-tickets under a parent with its project, priority and ready label."""
@@ -1325,6 +1371,8 @@ class Outcome:
     url: str = ""
     pause_kind: str = ""
     created: list = field(default_factory=list)
+    repo: str = ""
+    rollback: bool = False
 
 
 def parse_split(output):
@@ -1372,7 +1420,7 @@ class Attempt:
 
     def __init__(self, config, engine, gates, github, work_root, tracker=None,
                  guides_dir=None, settings_path=None, dry_run=False, clock=datetime.now,
-                 quota=None, end_at=None):
+                 quota=None, end_at=None, sleep_fn=None, log_fn=None):
         self.config = config
         self.engine = engine
         self.gates = gates
@@ -1383,6 +1431,8 @@ class Attempt:
         self.clock = clock
         self.quota = quota
         self.end_at = end_at
+        self.sleep = sleep_fn or time.sleep
+        self.log = log_fn or log
         self.gate_cfg = config.get("gates") or {}
         self.github_cfg = config.get("github") or {}
         self.split_cfg = config.get("splitting") or {}
@@ -1390,10 +1440,10 @@ class Attempt:
         self.settings_path = settings_path or claude_settings_path_for(config)
 
     def outcome(self, ticket, kind, reason="", pr_url="", branch="",
-                pause_kind="", created=None):
+                pause_kind="", created=None, rollback=False):
         return Outcome(ticket.identifier, kind, reason, pr_url, branch,
                        ticket.title, ticket.issue.get("url", ""), pause_kind,
-                       list(created or []))
+                       list(created or []), ticket.repo, rollback)
 
     def commits_ahead(self, wc):
         code, out = git(["rev-list", "--count", "origin/main..HEAD"], wc.path)
@@ -1506,6 +1556,234 @@ class Attempt:
         return self.outcome(ticket, "paused", reason, branch=branch,
                             pause_kind=pause_kind)
 
+    # ----- shipping to prod (M3) -----
+
+    def _prod_command(self, wc, command, timeout=900):
+        """Deploy, Smoke or acceptance command in the Work copy, with the repo env."""
+        return run([SHELL, "-lc", str(command)], wc.path, timeout=timeout,
+                   extra_env=checks_env(wc.path))
+
+    def _deploy(self, wc, entry):
+        command = str(entry.get("deploy") or "").strip()
+        if not command:
+            return True, ""
+        self.log(f"deploy: {command}")
+        code, out = self._prod_command(wc, command)
+        if code != 0:
+            self.log(f"deploy failed\n{clip(out, 1000)}")
+        return code == 0, out
+
+    def smoke_results(self, wc, entry):
+        """Run every Smoke test command, retrying a failure; (ok, results)."""
+        retries = int(entry.get("smoke_retries", DEFAULT_SMOKE_RETRIES))
+        wait_s = float(entry.get("smoke_wait_s", DEFAULT_SMOKE_WAIT))
+        results = []
+        for command in smoke_commands(entry):
+            output = ""
+            ok = False
+            for tries in range(retries + 1):
+                code, output = self._prod_command(wc, command)
+                if code == 0:
+                    ok = True
+                    break
+                if tries < retries:
+                    self.log(f"Smoke test failed; retry {tries + 1}/{retries}")
+                    if wait_s > 0:
+                        self.sleep(wait_s)
+            results.append((command, ok, output))
+            if not ok:
+                return False, results
+        return True, results
+
+    def _wait_ci_with_fix(self, ticket, wc, pr, system_extra, gate):
+        """Wait for CI with the configured fix rounds; returns (gate, stopped Outcome)."""
+        if not ticket.entry.get("require_ci", True):
+            return gate, None
+        ci_fixes = int(float(self.github_cfg.get("ci_fix_rounds", 1)))
+        for number in range(ci_fixes + 1):
+            ok, ci_out = self.github.wait_checks(wc, pr.url)
+            if ok:
+                return gate, None
+            if number == ci_fixes:
+                return gate, self.stop(ticket, wc,
+                                       "CI failed: " + clip(ci_out, 800), pr.url)
+            self.log(f"{ticket.identifier}: CI failed; fix round {number + 1}/{ci_fixes}")
+            result = self._call_engine(
+                build_fix_prompt(ticket, "CI failed", ci_out), wc, system_extra)
+            if result.status != "finished":
+                return gate, self._failure(ticket, wc, result,
+                                           "the CI fix round", pr.url)
+            gate = self.gates.check(wc, ticket.entry)
+            if not gate.ok:
+                return gate, self.stop(ticket, wc, gate.reason, pr.url)
+            if self._night_over():
+                return gate, self.pause(
+                    ticket, wc, "the Night window ended before the CI fix push", "night")
+            code, out = self.github.push(wc)
+            if code != 0:
+                return gate, self.stop(ticket, wc,
+                                       "push failed: " + clip(out, 500), pr.url)
+        return gate, None
+
+    def _rebase_on_main(self, wc):
+        """Rebase the branch on origin/main; (ok, moved, output). Conflicts are aborted."""
+        code, out = git(["fetch", "origin", "main"], wc.path, timeout=300)
+        if code != 0:
+            return False, False, "git fetch failed: " + out
+        code, _out = git(["merge-base", "--is-ancestor", "origin/main", "HEAD"], wc.path)
+        if code == 0:
+            return True, False, ""
+        code, out = git(["rebase", "origin/main"], wc.path)
+        if code != 0:
+            git(["rebase", "--abort"], wc.path, timeout=120)
+            return False, True, out
+        return True, True, ""
+
+    def _green_pr_only(self, ticket, pr, entry):
+        """A green PR is the outcome when the Registry does not allow a merge."""
+        if self.tracker is None:
+            return
+        why = ("this repo has no Smoke test"
+               if not smoke_commands(entry) else "auto_merge is off for this repo")
+        try:
+            self.tracker.shipped(ticket.issue, pr.url, done=False,
+                                 note=f"The PR is green but not merged: {why}.")
+        except Exception as e:
+            self.log(f"{ticket.identifier}: could not write the green-PR comment: {e}")
+        try:
+            self.tracker.close_parent_if_done(ticket.issue)
+        except Exception as e:
+            self.log(f"{ticket.identifier}: could not close the parent: {e}")
+
+    def _ship(self, ticket, wc, pr, gate, system_extra):
+        """Take a green PR to prod: rebase, recheck, merge, deploy, Smoke, Done."""
+        entry = ticket.entry
+        if not can_merge(entry):
+            self._green_pr_only(ticket, pr, entry)
+            self.log(f"{ticket.identifier}: green PR {pr.url} (not merged: "
+                + ("no Smoke test" if not smoke_commands(entry) else "auto_merge off")
+                + ")")
+            return self.outcome(ticket, "green-pr", "", pr.url, wc.branch)
+
+        ok, moved, out = self._rebase_on_main(wc)
+        if not ok:
+            return self.stop(ticket, wc,
+                             "rebase conflict on main; the model never resolves it: "
+                             + clip(out, 500), pr.url)
+        if moved:
+            self.log(f"{ticket.identifier}: rebased on main; rerunning checks and CI")
+            gate = self.gates.check(wc, entry)
+            if not gate.ok:
+                return self.stop(ticket, wc,
+                                 "checks failed after the rebase: " + gate.reason,
+                                 pr.url)
+            code, out = git(["push", "--force-with-lease", "-u", "origin", wc.branch],
+                            wc.path, timeout=300)
+            if code != 0:
+                return self.stop(ticket, wc,
+                                 "push after the rebase failed: " + clip(out, 500),
+                                 pr.url)
+            gate, failed = self._wait_ci_with_fix(ticket, wc, pr, system_extra, gate)
+            if failed is not None:
+                return failed
+
+        merged, out = self.github.merge(wc, wc.branch)
+        if not merged:
+            return self.stop(ticket, wc, "merge failed: " + clip(out, 500), pr.url)
+        self.log(f"{ticket.identifier}: squash-merged {pr.url}")
+
+        git(["fetch", "origin", "main"], wc.path, timeout=300)
+        code, sha_out = git(["rev-parse", "origin/main"], wc.path)
+        merge_sha = sha_out.strip() if code == 0 else ""
+
+        ok, out = self._deploy(wc, entry)
+        if not ok:
+            return self._rollback(ticket, wc, pr, merge_sha,
+                                  "deploy failed: " + clip(out, 500))
+        ok, results = self.smoke_results(wc, entry)
+        if not ok:
+            return self._rollback(ticket, wc, pr, merge_sha,
+                                  "the Smoke test failed: " + smoke_reason(results))
+
+        acceptance = str(entry.get("acceptance") or "").strip()
+        if acceptance:
+            self.log(f"{ticket.identifier}: acceptance check")
+            code, out = self._prod_command(wc, acceptance)
+            if code != 0:
+                return self._rollback(
+                    ticket, wc, pr, merge_sha,
+                    "the acceptance check failed: " + clip(out, 500))
+
+        if self.tracker is not None:
+            try:
+                self.tracker.shipped(ticket.issue, pr.url, done=True)
+            except Exception as e:
+                self.log(f"{ticket.identifier}: could not write the Shipped outcome: {e}")
+            try:
+                self.tracker.close_parent_if_done(ticket.issue)
+            except Exception as e:
+                self.log(f"{ticket.identifier}: could not close the parent: {e}")
+        self.log(f"{ticket.identifier}: shipped to prod ({pr.url})")
+        return self.outcome(ticket, "shipped", "", pr.url, wc.branch)
+
+    def _revert(self, ticket, wc, merge_sha, original_pr):
+        """Open and merge a revert PR for the squash commit; (ok, url, output)."""
+        branch = f"nightly/revert-{slug(ticket.identifier)}"
+        code, out = git(["fetch", "origin", "main"], wc.path, timeout=300)
+        if code != 0:
+            return False, "", "git fetch failed: " + out
+        code, out = git(["checkout", "-B", branch, "origin/main"], wc.path)
+        if code != 0:
+            return False, "", out
+        wc.branch = branch
+        code, out = git(["revert", "--no-edit", merge_sha], wc.path)
+        if code != 0:
+            git(["revert", "--abort"], wc.path, timeout=120)
+            return False, "", "git revert failed: " + out
+        code, out = self.github.push(wc)
+        if code != 0:
+            return False, "", "push failed: " + out
+        made = self.github.create_pr(
+            wc, f"Revert {ticket.identifier}: failed Smoke test"[:140],
+            f"Reverts the merge of {ticket.identifier} after its prod Smoke test "
+            f"failed.\n\nOriginal PR: {original_pr}\n")
+        if not made.url:
+            return False, "", "revert PR failed: " + made.error
+        ok, out = self.github.merge(wc, branch)
+        if not ok:
+            return False, made.url, "revert PR merge failed: " + out
+        return True, made.url, out
+
+    def _rollback(self, ticket, wc, pr, merge_sha, first_reason):
+        """Prod failed after merge: revert, redeploy, Smoke again, report and Stop."""
+        self.log(f"{ticket.identifier}: {first_reason}; rolling back")
+        revert_url = ""
+        if merge_sha:
+            ok, revert_url, out = self._revert(ticket, wc, merge_sha, pr.url)
+        else:
+            ok, out = False, "no merge commit was found to revert"
+        if ok:
+            self.log(f"{ticket.identifier}: revert merged ({revert_url}); redeploying")
+            deployed, deploy_out = self._deploy(wc, ticket.entry)
+            if not deployed:
+                after = "could not run: deploy failed: " + clip(deploy_out, 300)
+            else:
+                after_ok, results = self.smoke_results(wc, ticket.entry)
+                after = "passed" if after_ok else "failed: " + smoke_reason(results)
+        else:
+            after = "could not run: " + clip(out, 300)
+        reason = (f"{first_reason}. Nightly reverted the merge"
+                  + (f" in {revert_url}" if revert_url else "")
+                  + f"; the Smoke test after the revert {after}.")
+        if self.tracker is not None:
+            try:
+                self.tracker.stopped(ticket.issue, reason, pr.url, draft=False)
+            except Exception as e:
+                self.log(f"{ticket.identifier}: could not write the rollback outcome: {e}")
+        self.log(f"{ticket.identifier}: rolled back - {reason}")
+        return self.outcome(ticket, "stopped", reason, pr.url, wc.branch,
+                            rollback=True)
+
     def _split(self, ticket, wc, reason, system_extra):
         """Ask the model for a split and create the Sub-tickets under the parent."""
         if ticket.parent:
@@ -1588,41 +1866,10 @@ class Attempt:
             return self.stop(ticket, wc,
                              "PR creation failed: " + clip(pr.error, 500))
         log(f"{ticket.identifier}: PR {pr.url}")
-        if ticket.entry.get("require_ci", True):
-            ci_fixes = int(float(self.github_cfg.get("ci_fix_rounds", 1)))
-            for number in range(ci_fixes + 1):
-                ok, ci_out = self.github.wait_checks(wc, pr.url)
-                if ok:
-                    break
-                if number == ci_fixes:
-                    return self.stop(ticket, wc,
-                                     "CI failed: " + clip(ci_out, 800), pr.url)
-                log(f"{ticket.identifier}: CI failed; one fix round")
-                result = self._call_engine(
-                    build_fix_prompt(ticket, "CI failed", ci_out), wc, system_extra)
-                if result.status != "finished":
-                    return self._failure(ticket, wc, result, "the CI fix round", pr.url)
-                gate = self.gates.check(wc, ticket.entry)
-                if not gate.ok:
-                    return self.stop(ticket, wc, gate.reason, pr.url)
-                if self._night_over():
-                    return self.pause(
-                        ticket, wc, "the Night window ended before the CI fix push",
-                        "night")
-                code, out = self.github.push(wc)
-                if code != 0:
-                    return self.stop(ticket, wc,
-                                     "push failed: " + clip(out, 500), pr.url)
-        if self.tracker is not None:
-            try:
-                self.tracker.shipped(ticket.issue, pr.url)
-            except Exception as e:      # keep the Night going; the report still shows it
-                log(f"{ticket.identifier}: could not write the Shipped marker: {e}")
-            try:
-                self.tracker.close_parent_if_done(ticket.issue)
-            except Exception as e:     # a parent bookkeeping failure never unships
-                log(f"{ticket.identifier}: could not close the parent: {e}")
-        return self.outcome(ticket, "green-pr", "", pr.url, wc.branch)
+        gate, failed = self._wait_ci_with_fix(ticket, wc, pr, system_extra, gate)
+        if failed is not None:
+            return failed
+        return self._ship(ticket, wc, pr, gate, system_extra)
 
     def run(self, ticket):
         pause = ticket.pause
@@ -1701,6 +1948,8 @@ class Night:
         self.sleep = sleep_fn or time.sleep
         self.attempted = set()
         self.split_parents = set()
+        self.rolled_back = set()
+        self.rollbacks = 0
         self.outcomes = []
         self.skipped = {}
         self.quota_waits = 0
@@ -1892,6 +2141,16 @@ class Night:
                     except Exception as e:
                         self.log(f"could not close split parent {ident}: {e}")
             ranked = [t for t in ranked if t.identifier not in self.attempted]
+            for ticket in ranked:
+                if ticket.repo not in self.rolled_back:
+                    continue
+                self.skipped[ticket.identifier] = {
+                    "reason": f"repo {ticket.repo} rolled back earlier this Night",
+                    "url": ticket.issue.get("url", ""),
+                    "title": ticket.title}
+                self.log(f"skip {ticket.identifier}: repo {ticket.repo} "
+                         "rolled back earlier this Night")
+            ranked = [t for t in ranked if t.repo not in self.rolled_back]
             if not ranked:
                 self.log("no ready Ticket left")
                 self.end_reason = ("no ready Ticket left"
@@ -1908,7 +2167,8 @@ class Night:
                               guides_dir=self.guides_dir,
                               settings_path=self.settings_path,
                               dry_run=self.dry_run, clock=self.clock,
-                              quota=self.quota, end_at=end_at)
+                              quota=self.quota, end_at=end_at,
+                              sleep_fn=self.sleep, log_fn=self.log)
             outcome = attempt.run(ticket)
             self.outcomes.append(outcome)
             if outcome.kind in ("green-pr", "shipped"):
@@ -1938,6 +2198,15 @@ class Night:
                     stopped_in_row = 0
                 self.log(f"{outcome.ticket}: {outcome.kind}" +
                          (f" ({outcome.reason})" if outcome.reason else ""))
+            if outcome.rollback:
+                self.rollbacks += 1
+                self.rolled_back.add(outcome.repo)
+                self.log(f"repo {outcome.repo} is skipped after the rollback")
+                if self.rollbacks >= 2:
+                    self.end_reason = "a second rollback in the same Night"
+                    self.log("Brake: " + self.end_reason + "; the Night ends")
+                    exit_code = 1
+                    break
             if stopped_in_row >= brake_count:
                 self.end_reason = (f"the Brake ({stopped_in_row} Stopped Attempts "
                                    "in a row)")
@@ -1945,12 +2214,14 @@ class Night:
                 exit_code = 1
                 break
         green = sum(1 for o in self.outcomes if o.kind == "green-pr")
+        shipped = sum(1 for o in self.outcomes if o.kind == "shipped")
         dry = sum(1 for o in self.outcomes if o.kind == "dry-run")
         stopped = sum(1 for o in self.outcomes if o.kind == "stopped")
         split = sum(1 for o in self.outcomes if o.kind == "split")
         paused = sum(1 for o in self.outcomes if o.kind == "paused")
-        self.log(f"Night done: {len(self.outcomes)} Attempts, {green} green PRs, "
-                 f"{split} split, {paused} paused, {dry} dry-run, {stopped} stopped")
+        self.log(f"Night done: {len(self.outcomes)} Attempts, {shipped} shipped, "
+                 f"{green} green PRs, {split} split, {paused} paused, {dry} dry-run, "
+                 f"{stopped} stopped")
         self.post_report()
         return exit_code
 
@@ -2030,7 +2301,7 @@ def main(argv=None):
             night_id = "nightly-" + datetime.now().strftime("%m%d")
             open_log(os.environ.get("NIGHTLY_LOG_DIR") or paths.get("log_dir",
                       "~/Library/Logs/nightly"), night_id)
-            log(f"Nightly M4 on {here}; config {args.config}; dry_run={args.dry_run}")
+            log(f"Nightly M3 on {here}; config {args.config}; dry_run={args.dry_run}")
             tracker = Tracker(linear, config.get("linear"), dry_run=args.dry_run)
             night = Night(config, queue, Engine(config.get("engine")),
                           Gates(config.get("gates")), GitHub(config.get("github")),
