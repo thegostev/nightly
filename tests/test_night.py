@@ -2369,6 +2369,25 @@ acceptance = ""
         self.assertIn("a second rollback in the same Night", report)
 
 
+class ErrandPromptShapeTest(unittest.TestCase):
+    """LAG-1291: a Block's `start_with` shapes the top of the Result comment."""
+
+    def prompt(self, label):
+        kinds = kindslib.Kinds.from_file(REAL_KINDS)
+        result = kinds.resolve(ticket("LAG-2", labels=(label,)))
+        self.assertTrue(result.ok, result.skip)
+        return nightly.build_errand_prompt(result.plan, "")
+
+    def test_freestyle_starts_the_comment_with_what_i_chose_and_why(self):
+        prompt = self.prompt("agent:freestyle")
+        self.assertIn("Start with: What I chose and why", prompt)
+        self.assertIn('Begin the comment with "What I chose and why"', prompt)
+
+    def test_a_kind_without_start_with_keeps_the_verdict_first(self):
+        prompt = self.prompt("agent:summarize")
+        self.assertNotIn("Begin the comment with", prompt)
+
+
 class ErrandTest(NightCase):
     """The tracer: an `agent:summarize` issue is one Errand end to end (LAG-1287)."""
 

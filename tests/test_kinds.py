@@ -47,11 +47,11 @@ kinds:
           - Write the notes.
 """
 
-# The four example Kinds exactly as the how-to writes them (kinds-yaml-guide.md).
+# The example Kinds exactly as the how-to writes them (kinds-yaml-guide.md).
 EXAMPLES = """
 version: 1
 
-queue_order: [agent:dev, agent:job-opening, agent:summarize, agent:freestyle]
+queue_order: [agent:dev, agent:job-opening, agent:summarize, agent:research, agent:freestyle]
 
 defaults:
   agents: [familiar, nightly]
@@ -72,7 +72,7 @@ defaults:
 kinds:
   agent:job-opening:
     description: A job opening Alex might apply to.
-    default_blocks: [decode, reputation, extras]
+    default_blocks: [decode, reputation, fit, extras]
     blocks:
       decode:
         mode: recipe
@@ -81,13 +81,18 @@ kinds:
           - Must-haves vs nice-to-haves.
           - Hidden signals (team stage, on-call, pace, "fast-paced" = red flag).
           - Pay, contract type (B2B?), location and remote rules.
-          - Fit vs Alex's targets (pay floor, remote EU, infra/platform).
       reputation:
         mode: outcome
         goal: Verdict on the company - proceed, caution, avoid, or not enough evidence.
         done_when:
           - At least 3 dated sources (reviews, news, forums).
           - Recurring complaints named, or "none found".
+      fit:
+        mode: outcome
+        goal: Fit vs Alex's targets - pay floor, remote EU, infra/platform work.
+        done_when:
+          - Each target marked meet, miss or unknown, with its evidence.
+          - One line on whether to apply, given the gaps.
       interview:
         mode: outcome
         goal: Top 10 likely questions, each linked to one of Alex's stories.
@@ -96,7 +101,6 @@ kinds:
       extras:
         mode: explore
         question: What else would change the apply / don't-apply call?
-    refs: [jobbjakt/targets.md]
 
   agent:summarize:
     description: A course, video, PDF or thread to turn into notes.
@@ -108,6 +112,19 @@ kinds:
           - 5-7 key ideas in plain words.
           - What Alex can do with it (max 3 actions).
           - Open questions.
+
+  agent:research:
+    description: A defined question to answer with a sourced brief and a recommendation.
+    default_blocks: [brief]
+    blocks:
+      brief:
+        mode: recipe
+        steps:
+          - Restate the question in one line; if it is not defined, ask.
+          - Find at least 3 dated sources; prefer primary ones.
+          - The Verdict line is the recommendation, with its main reason.
+          - 3-5 bullets carry the sourced brief - the answer, not the search log.
+          - The second Gaps / assumptions item is the open questions that remain.
 
   agent:freestyle:
     description: Anything. Do what adds the most value for Alex.
@@ -131,8 +148,64 @@ class RealFileTest(unittest.TestCase):
 
     def test_the_heim_file_validates(self):
         self.assertEqual(self.kinds.version, 1)
-        self.assertEqual(self.kinds.queue_order[0], "agent:dev")
+        self.assertEqual(self.kinds.queue_order, [
+            "agent:dev", "agent:job-opening", "agent:summarize",
+            "agent:research", "agent:freestyle"])
         self.assertIn("agent:summarize", self.kinds.kinds)
+
+    def test_the_three_new_starting_kinds_are_defined(self):
+        self.assertEqual(set(self.kinds.kinds), {
+            "agent:dev", "agent:job-opening", "agent:summarize",
+            "agent:research", "agent:freestyle"})
+
+    def test_each_starting_kind_resolves(self):
+        for label in self.kinds.queue_order:
+            with self.subTest(label):
+                result = self.kinds.resolve(issue(label))
+                self.assertTrue(result.ok, result.skip)
+                self.assertEqual(result.plan.kind_label, label)
+
+    def test_job_opening_has_its_five_blocks(self):
+        kind = self.kinds.kinds["agent:job-opening"]
+        self.assertEqual([block.name for block in kind.blocks],
+                         ["decode", "reputation", "fit", "extras"])
+        self.assertEqual([block.mode for block in kind.blocks],
+                         ["recipe", "outcome", "outcome", "explore"])
+        self.assertNotIn("interview", kind.default_blocks)
+        self.assertIn("interview", kind.all_blocks)
+        self.assertEqual(kind.all_blocks["interview"].mode, "outcome")
+
+    def test_job_opening_reputation_names_the_four_verdicts(self):
+        reputation = self.kinds.kinds["agent:job-opening"].all_blocks["reputation"]
+        for word in ("proceed", "caution", "avoid", "not enough evidence"):
+            self.assertIn(word, reputation.goal)
+        self.assertEqual(len(reputation.done_when), 2)
+        self.assertIn("3 dated sources", reputation.done_when[0])
+
+    def test_job_opening_fit_measures_alexs_targets(self):
+        fit = self.kinds.kinds["agent:job-opening"].all_blocks["fit"]
+        self.assertIn("Alex's targets", fit.goal)
+        self.assertTrue(fit.done_when)
+
+    def test_research_is_a_sourced_brief_with_a_recommendation(self):
+        blocks = self.kinds.kinds["agent:research"].blocks
+        self.assertEqual([block.name for block in blocks], ["brief"])
+        self.assertEqual(blocks[0].mode, "recipe")
+        text = " ".join(blocks[0].steps).lower()
+        self.assertIn("question", text)
+        self.assertIn("source", text)
+        self.assertIn("recommendation", text)
+        self.assertIn("open questions", text)
+
+    def test_freestyle_has_the_menu_and_the_opening_line(self):
+        blocks = self.kinds.kinds["agent:freestyle"].blocks
+        self.assertEqual([block.name for block in blocks], ["choose"])
+        self.assertEqual(blocks[0].mode, "explore")
+        self.assertEqual(blocks[0].ideas, [
+            "risks", "next_3_actions", "missing_info", "options",
+            "reputation_check", "cost_estimate"])
+        self.assertEqual(blocks[0].start_with, "What I chose and why")
+        self.assertIn("Start with: What I chose and why", blocks[0].render())
 
     def test_agent_dev_is_a_handler_with_no_blocks(self):
         dev = self.kinds.kinds["agent:dev"]
@@ -234,7 +307,7 @@ class SelectionTableTest(unittest.TestCase):
                           "agent:freestyle"])
         self.assertEqual(
             [[block.name for block in kind.blocks] for kind in result.plan.kinds],
-            [["decode", "reputation", "extras"], ["notes"], ["choose"]])
+            [["decode", "reputation", "fit", "extras"], ["notes"], ["choose"]])
 
     def test_a_kind_agents_list_overrides_the_default(self):
         data = kindslib.parse_yaml(MINIMAL)
@@ -258,28 +331,30 @@ class ExampleKindsTest(unittest.TestCase):
         self.assertTrue(result.ok, result.skip)
         return result.plan.kinds[0].blocks
 
-    def test_the_four_example_kinds_load(self):
+    def test_the_five_example_kinds_load(self):
         self.assertEqual(set(self.kinds.kinds),
                          {"agent:dev", "agent:job-opening",
-                          "agent:summarize", "agent:freestyle"})
+                          "agent:summarize", "agent:research",
+                          "agent:freestyle"})
 
     def test_job_opening_runs_its_default_blocks_in_order(self):
         blocks = self.blocks("agent:job-opening")
         self.assertEqual([block.name for block in blocks],
-                         ["decode", "reputation", "extras"])
+                         ["decode", "reputation", "fit", "extras"])
         self.assertEqual([block.mode for block in blocks],
-                         ["recipe", "outcome", "explore"])
-        self.assertEqual(len(blocks[0].steps), 5)
+                         ["recipe", "outcome", "outcome", "explore"])
+        self.assertEqual(len(blocks[0].steps), 4)
         self.assertIn("Verdict on the company", blocks[1].goal)
         self.assertEqual(len(blocks[1].done_when), 2)
-        self.assertEqual(blocks[2].question,
+        self.assertIn("Alex's targets", blocks[2].goal)
+        self.assertEqual(blocks[3].question,
                          "What else would change the apply / don't-apply call?")
 
     def test_the_recipe_block_renders_its_steps(self):
         text = self.blocks("agent:job-opening")[0].render()
         self.assertIn("### Block decode (recipe)", text)
         self.assertIn("1. Archetype", text)
-        self.assertIn("5. Fit vs Alex's targets", text)
+        self.assertIn("4. Pay", text)
 
     def test_the_outcome_block_renders_goal_and_done_when(self):
         text = self.blocks("agent:job-opening")[1].render()
@@ -305,8 +380,8 @@ class ExampleKindsTest(unittest.TestCase):
         self.assertEqual(dev.all_blocks, {})
 
     def test_every_example_kind_resolves_to_a_plan(self):
-        for label in ("agent:dev", "agent:job-opening",
-                      "agent:summarize", "agent:freestyle"):
+        for label in ("agent:dev", "agent:job-opening", "agent:summarize",
+                      "agent:research", "agent:freestyle"):
             with self.subTest(label):
                 result = self.kinds.resolve(issue(label))
                 self.assertTrue(result.ok, result.skip)
