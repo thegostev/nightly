@@ -26,7 +26,7 @@ project_id = "b2a1d951-b318-4673-bbb9-c7c67f6ae0e9"
 
 [linear]
 team = "LAG"
-ready_label = "ready-for-agent" # `agent:dev` is accepted as an alias until the rename (LAG-1292)
+ready_label = "agent:dev"       # the dev Kind label (ADR 0001)
 human_label = "ready-for-human"
 todo_state = "Todo"             # where a Stopped Ticket waits for Alex
 done_state = "Done"             # where a Shipped Ticket lands
@@ -73,7 +73,8 @@ ci_fix_rounds = 1
 work_root = "~/nightly-work"
 log_dir = "~/Library/Logs/nightly"
 lock = "~/Library/Application Support/nightly/lock"
-# Shared with Familiar: rules.md and one Guide per language, next to the Registry.
+# Shared with Familiar: one Guide per language, next to the Registry.
+# The shared dev rules live in Heim/guardrails/dev.md.
 guides = "~/Documents/Obsidian/Heim/agents/guides"
 claude_settings = "~/Library/Application Support/nightly/claude-settings.json"
 # planlib = "~/Documents/Obsidian/Heim/agents/planlib.py"   # default: next to the Registry

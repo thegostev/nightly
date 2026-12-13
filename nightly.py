@@ -61,9 +61,8 @@ OPEN_STATES = {"backlog", "unstarted"}       # Backlog or Todo only
 DONE_STATES = {"completed", "canceled"}
 CLOSED_PROJECT_STATES = {"completed", "canceled"}
 REPO_LABEL = "repo:"
-READY_LABEL = "ready-for-agent"
-# `agent:dev` is the new name, accepted as an alias until the Linear rename (LAG-1292, ADR 0001).
-READY_LABEL_ALIASES = ("agent:dev",)
+# The dev Kind label (ADR 0001, LAG-1292). Matched exactly, never by substring.
+READY_LABEL = "agent:dev"
 OFF_LIMITS = {"nightly", "familiar"}     # an agent never works on itself
 DEFAULT_LAUNCH = "ollama launch claude --model {model} --yes -- --permission-mode bypassPermissions -p"
 SOFT_COMMIT_LINES = 100                  # listed in the PR body
@@ -886,8 +885,6 @@ class Queue:
         self.cfg = linear_cfg or {}
         self.team = self.cfg.get("team", "LAG")
         self.ready = self.cfg.get("ready_label", READY_LABEL)
-        self.ready_labels = (self.ready,) + tuple(
-            name for name in READY_LABEL_ALIASES if name != self.ready)
         self.human = self.cfg.get("human_label", "ready-for-human")
         self.maintenance = self.cfg.get("maintenance_project", "Maintenance & Enablement")
         self.initiative = self.cfg.get("initiative", "Making")
@@ -965,7 +962,7 @@ class Queue:
         if state_type(issue) not in OPEN_STATES:
             return f"state {state_type(issue) or 'unknown'} is not Backlog or Todo"
         labels = label_names(issue)
-        if not labels.intersection(self.ready_labels):
+        if self.ready not in labels:
             return f"no {self.ready} label"
         if self.human in labels:
             return f"has {self.human}"
@@ -1197,12 +1194,12 @@ def detect_stack(worktree):
     return ""
 
 
-def shared_system_prompt(guides_dir, worktree):
-    """Shared Familiar rules, Nightly's rules and the repo's Stack guide (never in the repo)."""
+def shared_system_prompt(guides_dir, worktree, guardrails_dir=None):
+    """Shared dev rules, Nightly's rules and the repo's Stack guide (never in the repo)."""
     parts = []
-    rules = Path(guides_dir) / "rules.md"
+    rules = Path(guardrails_dir or default_guardrails_dir()) / "dev.md"
     if rules.is_file():
-        parts.append("## Shared rules (Familiar and Nightly)\n" +
+        parts.append("## Shared dev rules (Heim/guardrails/dev.md)\n" +
                      clip(rules.read_text(errors="replace"), 8000))
     parts.append(NIGHTLY_RULES)
     stack = detect_stack(worktree)
@@ -1556,8 +1553,6 @@ class Tracker:
         self.team = self.cfg.get("team", "LAG")
         self.human = self.cfg.get("human_label", "ready-for-human")
         self.ready = self.cfg.get("ready_label", READY_LABEL)
-        self.ready_labels = (self.ready,) + tuple(
-            name for name in READY_LABEL_ALIASES if name != self.ready)
         self.todo = self.cfg.get("todo_state", "Todo")
         self.done = self.cfg.get("done_state", "Done")
         self.progress = self.cfg.get("progress_state", "In Progress")
@@ -1687,13 +1682,12 @@ class Tracker:
         project = parent_issue.get("project") or {}
         if project.get("id"):
             inputs["projectId"] = project["id"]
-        # The unit must route like its parent: keep the parent's ready label (either
-        # its old or new name) and every repo: label, which win over the Linear
-        # project in the Registry.
+        # The unit must route like its parent: keep the parent's ready label and
+        # every repo: label, which win over the Linear project in the Registry.
         parent_labels = {node.get("name") for node in
                          ((parent_issue.get("labels") or {}).get("nodes") or [])}
-        label_ids = [labels[name] for name in self.ready_labels
-                     if name in parent_labels and labels.get(name)]
+        label_ids = ([labels[self.ready]]
+                     if self.ready in parent_labels and labels.get(self.ready) else [])
         label_ids += [node["id"] for node in
                       ((parent_issue.get("labels") or {}).get("nodes") or [])
                       if str(node.get("name") or "").startswith(REPO_LABEL)
@@ -1870,7 +1864,8 @@ class Attempt:
     """One Ticket end to end. Pauses on quota or the Night end; splits big Tickets."""
 
     def __init__(self, config, engine, gates, github, work_root, tracker=None,
-                 guides_dir=None, settings_path=None, dry_run=False, clock=datetime.now,
+                 guides_dir=None, guardrails_dir=None, settings_path=None,
+                 dry_run=False, clock=datetime.now,
                  quota=None, end_at=None, sleep_fn=None, log_fn=None, planlib=None):
         self.config = config
         self.engine = engine
@@ -1888,6 +1883,8 @@ class Attempt:
         self.github_cfg = config.get("github") or {}
         self.split_cfg = config.get("splitting") or {}
         self.guides_dir = guides_dir or guides_dir_for(config)
+        self.guardrails_dir = (Path(guardrails_dir).expanduser() if guardrails_dir
+                               else default_guardrails_dir(config))
         self.settings_path = settings_path or claude_settings_path_for(config)
         self.planlib = planlib or load_planlib(config)
 
@@ -2444,7 +2441,8 @@ class Attempt:
         protected = ticket.entry.get("protected") or DEFAULT_PROTECTED
         write_claude_settings(self.settings_path, protected)
         rules = repo_rules(str(wc.path))
-        system_extra = shared_system_prompt(self.guides_dir, str(wc.path))
+        system_extra = shared_system_prompt(self.guides_dir, str(wc.path),
+                                            self.guardrails_dir)
         if not resumed and not ticket.parent:
             # A Sub-ticket is already one planned unit; planning it again could only
             # try to nest a second level, which ADR 0011 forbids.
@@ -3144,6 +3142,7 @@ class Night:
             attempt = Attempt(self.config, self.engine, self.gates, self.github,
                               self.work_root, tracker=self.tracker,
                               guides_dir=self.guides_dir,
+                              guardrails_dir=self.guardrails_dir,
                               settings_path=self.settings_path,
                               dry_run=self.dry_run, clock=self.clock,
                               quota=self.quota, end_at=end_at,

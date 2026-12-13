@@ -92,7 +92,7 @@ GIT_ENV = {
     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
     "GIT_CONFIG_NOSYSTEM": "1",
 }
-LABEL_IDS = {"ready-for-agent": "lbl-ready", "ready-for-human": "lbl-human",
+LABEL_IDS = {"agent:dev": "lbl-ready", "ready-for-human": "lbl-human",
              "repo:demo": "lbl-repo", "agent:summarize": "lbl-summarize",
              "agent:done": "lbl-done"}
 
@@ -102,7 +102,7 @@ def git(cwd, *args):
                    text=True, env={**os.environ, **GIT_ENV})
 
 
-def ticket(ident, title="Do the thing", priority=2, labels=("ready-for-agent",),
+def ticket(ident, title="Do the thing", priority=2, labels=("agent:dev",),
            state="backlog", children=(), children_done=(), blocked_by=(), delegate=None,
            slug="abc123", created="2026-12-01T00:00:00Z", url="",
            project_name="Other", project_status="started", initiatives=(),
@@ -146,7 +146,7 @@ class FakeLinear:
         self.project_updates = []
         self.fail_comment_marker = None
         self.failed_comments = []
-        self._labels = {"ready-for-agent": "lbl-ready", "ready-for-human": "lbl-human",
+        self._labels = {"agent:dev": "lbl-ready", "ready-for-human": "lbl-human",
                         "agent:summarize": "lbl-summarize", "agent:done": "lbl-done"}
         self._states = {"Backlog": "st-backlog", "Todo": "st-todo",
                         "In Progress": "st-progress", "Done": "st-done"}
@@ -681,7 +681,6 @@ class NightCase(unittest.TestCase):
         self.src = self.tmp / "demo"
         self.guides = self.tmp / "guides"
         self.guides.mkdir()
-        (self.guides / "rules.md").write_text("- keep changes small\n")
         (self.guides / "python.md").write_text("# Python\nUse pytest.\n")
         (self.guides / "go.md").write_text("# Go\nUse %w.\n")
         self.make_repo()
@@ -771,7 +770,7 @@ brake_count = {brake}
 
 [linear]
 team = "LAG"
-ready_label = "ready-for-agent"
+ready_label = "agent:dev"
 human_label = "ready-for-human"
 todo_state = "Todo"
 done_state = "Done"
@@ -942,15 +941,9 @@ class QueueOrderTest(NightCase):
         return nightly.Queue(FakeLinear(tickets), nightly.Registry(str(self.registry_path)),
                              config.get("linear"))
 
-    def test_agent_dev_alias_selects_the_ticket(self):
+    def test_agent_dev_selects_the_ticket(self):
         ranked, skipped = self.queue_for(
             [ticket("LAG-1", labels=("agent:dev",))]).collect()
-        self.assertEqual([t.identifier for t in ranked], ["LAG-1"])
-        self.assertEqual(skipped, [])
-
-    def test_ready_for_agent_still_selects_the_ticket(self):
-        ranked, skipped = self.queue_for(
-            [ticket("LAG-1", labels=("ready-for-agent",))]).collect()
         self.assertEqual([t.identifier for t in ranked], ["LAG-1"])
         self.assertEqual(skipped, [])
 
@@ -958,11 +951,13 @@ class QueueOrderTest(NightCase):
         ranked, skipped = self.queue_for(
             [ticket("LAG-1", labels=("agent-infra",))]).collect()
         self.assertEqual(ranked, [])
-        self.assertIn("no ready-for-agent label", skipped[0][1])
+        self.assertIn("no agent:dev label", skipped[0][1])
 
-    def test_agent_dev_alias_is_worked_like_ready_for_agent(self):
-        self.assertEqual(self.green_night([ticket("LAG-1", labels=("agent:dev",))]),
-                         ["LAG-1"])
+    def test_a_label_merely_containing_agent_dev_is_not_a_ready_label(self):
+        ranked, skipped = self.queue_for(
+            [ticket("LAG-1", labels=("my-agent:dev",))]).collect()
+        self.assertEqual(ranked, [])
+        self.assertIn("no agent:dev label", skipped[0][1])
 
     def test_parent_waits_for_its_children(self):
         parent = ticket("LAG-1", children=("LAG-2",))
@@ -1036,7 +1031,7 @@ class PickOnlyTest(NightCase):
     def test_pick_only_prints_the_queue_and_every_skip_reason(self):
         tickets = [
             ticket("LAG-1", priority=2),
-            ticket("LAG-2", labels=("ready-for-agent", "ready-for-human")),
+            ticket("LAG-2", labels=("agent:dev", "ready-for-human")),
             ticket("LAG-3", blocked_by=("LAG-9",)),
             ticket("LAG-4", slug="not-registered"),
             ticket("LAG-5", labels=("Bug",)),
@@ -1053,7 +1048,7 @@ class PickOnlyTest(NightCase):
         self.assertIn("has ready-for-human", text)
         self.assertIn("blocked by LAG-9", text)
         self.assertIn("not in the Registry", text)
-        self.assertIn("no ready-for-agent label", text)
+        self.assertIn("no agent:dev label", text)
         self.assertIn("state started is not Backlog or Todo", text)
         self.assertFalse(self.engine_log.exists())
 
@@ -1078,8 +1073,12 @@ class EngineCommandTest(unittest.TestCase):
 
 class DenyListTest(NightCase):
     def test_each_attempt_gets_guides_and_a_deny_list(self):
+        guardrails = self.tmp / "guardrails"
+        guardrails.mkdir()
+        (guardrails / "dev.md").write_text("- keep changes small\n")
         night = self.make_night([ticket("LAG-1")],
-                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)),
+                                guardrails=guardrails)
         self.assertEqual(night.run(), 0)
         lines = self.engine_lines()
         self.assertIn("settings deny", lines)
@@ -1097,26 +1096,45 @@ class GuidesTest(unittest.TestCase):
             root = Path(tmp)
             guides = root / "guides"
             guides.mkdir()
-            (guides / "rules.md").write_text("- shared rule\n")
+            guardrails = root / "guardrails"
+            guardrails.mkdir()
+            (guardrails / "dev.md").write_text("- shared rule\n")
             for stack, marker in (("go", "go.mod"), ("python", "pyproject.toml"),
                                   ("typescript", "package.json")):
                 (guides / f"{stack}.md").write_text(f"# {stack} guide\n")
                 (root / marker).write_text("x\n")
-                extra = nightly.shared_system_prompt(guides, root)
+                extra = nightly.shared_system_prompt(guides, root, guardrails)
                 self.assertIn(f"# {stack} guide", extra)
                 self.assertIn("- shared rule", extra)
                 self.assertIn("## Nightly rules", extra)
                 (root / marker).unlink()
+
+    def test_dev_rules_are_read_only_from_the_guardrails_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            guides = root / "guides"
+            guides.mkdir()
+            guardrails = root / "guardrails"
+            guardrails.mkdir()
+            (guides / "rules.md").write_text("- old copy\n")
+            (guardrails / "dev.md").write_text("- new dev rule\n")
+            work = root / "work"
+            work.mkdir()
+            extra = nightly.shared_system_prompt(guides, work, guardrails)
+            self.assertIn("- new dev rule", extra)
+            self.assertNotIn("old copy", extra)
 
     def test_no_guide_is_written_into_the_work_copy(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             guides = root / "guides"
             guides.mkdir()
-            (guides / "rules.md").write_text("- shared rule\n")
+            guardrails = root / "guardrails"
+            guardrails.mkdir()
+            (guardrails / "dev.md").write_text("- shared rule\n")
             work = root / "work"
             work.mkdir()
-            nightly.shared_system_prompt(guides, work)
+            nightly.shared_system_prompt(guides, work, guardrails)
             self.assertEqual(list(work.iterdir()), [])
 
 
@@ -1768,7 +1786,7 @@ class PlanTest(NightCase):
             self.unit("Schema", ["app.py"]),
             self.unit("Logic", ["logic.py"]))
         parent = ticket("LAG-1", "Big one",
-                        labels=("ready-for-agent", "repo:demo"))
+                        labels=("agent:dev", "repo:demo"))
         night = self.make_night([parent], AdvancingClock(datetime(2026, 12, 13, 0, 1)))
         self.assertEqual(night.run(), 0)
 
