@@ -56,7 +56,7 @@ DEFAULT_ENV = Path("~/.secrets/nightly.env")
 LINEAR_API = "https://api.linear.app/graphql"
 SHELL = "/bin/zsh" if Path("/bin/zsh").exists() else "/bin/bash"
 DEFAULT_PROTECTED = [".github/", ".env", ".secrets", ".venv/", "venv/", "node_modules/", ".git/"]
-SECRET_KEYS = {"LINEAR_API_KEY", "NIGHTLY_ENV"}
+SECRET_KEYS = {"LINEAR_API_KEY", "OLLAMA_API_KEY", "NIGHTLY_ENV"}
 OPEN_STATES = {"backlog", "unstarted"}       # Backlog or Todo only
 DONE_STATES = {"completed", "canceled"}
 CLOSED_PROJECT_STATES = {"completed", "canceled"}
@@ -227,8 +227,12 @@ def setting(env, name, default=""):
     return os.environ.get(name) or env.get(name) or default
 
 
-def clean_env(extra=None):
-    env = {k: v for k, v in os.environ.items() if k not in SECRET_KEYS}
+def clean_env(extra=None, keep_secrets=False):
+    """The child env. Keep secrets only for an Errand's tool server (ADR 0003)."""
+    if keep_secrets:
+        env = dict(os.environ)
+    else:
+        env = {k: v for k, v in os.environ.items() if k not in SECRET_KEYS}
     env.update(extra or {})
     return env
 
@@ -327,6 +331,83 @@ def default_guardrails_dir(config=None):
     if len(HERE.parents) > 2:
         return HERE.parents[2] / "guardrails"
     return HERE / "guardrails"
+
+
+def tool_server_path(config=None):
+    """Heim/agents/tools/server.py: the one MCP server every agent uses (ADR 0003)."""
+    tools_cfg = (config or {}).get("tools") or {}
+    explicit = os.environ.get("NIGHTLY_TOOL_SERVER") or tools_cfg.get("server") or ""
+    if explicit:
+        return Path(explicit).expanduser()
+    if len(HERE.parents) > 1:
+        return HERE.parents[1] / "tools" / "server.py"
+    return HERE / "tools" / "server.py"
+
+
+def mcp_client_path(config=None):
+    """Heim/agents/tools/mcp_client.py, the small MCP client Familiar also uses."""
+    tools_cfg = (config or {}).get("tools") or {}
+    explicit = os.environ.get("NIGHTLY_MCP_CLIENT") or tools_cfg.get("mcp_client") or ""
+    if explicit:
+        return Path(explicit).expanduser()
+    if len(HERE.parents) > 1:
+        return HERE.parents[1] / "tools" / "mcp_client.py"
+    return HERE / "mcp_client.py"
+
+
+def gates_path(config=None):
+    """Heim/guardrails/gates.yaml, enforced by the tool server, never by the model."""
+    tools_cfg = (config or {}).get("tools") or {}
+    explicit = os.environ.get("AGENT_GATES") or tools_cfg.get("gates") or ""
+    if explicit:
+        return Path(explicit).expanduser()
+    return default_guardrails_dir(config) / "gates.yaml"
+
+
+def load_mcp_client(config=None):
+    """Load Heim/agents/tools/mcp_client.py by path; one copy for both agents."""
+    path = mcp_client_path(config)
+    if not path.is_file():
+        raise SetupError(f"shared MCP client not found: {path}")
+    spec = importlib.util.spec_from_file_location("heim_mcp_client", path)
+    if spec is None or spec.loader is None:
+        raise SetupError(f"could not load the shared MCP client: {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(spec.name, None)
+        raise
+    return module
+
+
+def tool_server_argv(plan, config=None):
+    """The one server process for this Errand: its issue, Gates and extra gates."""
+    argv = [sys.executable, str(tool_server_path(config)),
+            "--issue", plan.issue.get("id") or "",
+            "--identifier", plan.identifier,
+            "--gates", str(gates_path(config)),
+            "--linear-url", LINEAR_API]
+    if plan.extra_gates:
+        argv += ["--extra-gates", ",".join(plan.extra_gates)]
+    return argv
+
+
+def mcp_config_for(plan, config=None):
+    """The `--mcp-config` Claude Code loads for an Errand (no secrets in the file)."""
+    return {"mcpServers": {"heim-tools": {
+        "command": sys.executable,
+        "args": tool_server_argv(plan, config)[1:]}}}
+
+
+def open_tool_client(plan, config=None):
+    """One MCP client on the shared server, used to post the Errand's writes."""
+    mcp = load_mcp_client(config)
+    client = mcp.MCPClient(tool_server_argv(plan, config),
+                           env=clean_env(keep_secrets=True), log=log)
+    client.start()
+    return client
 
 
 # ---------- shell ----------
@@ -1029,12 +1110,14 @@ class Engine:
         self.plan_disallowed = [str(tool).strip() for tool in tools if str(tool).strip()]
 
     def build_argv(self, prompt, system_extra="", settings_path="", plan=False,
-                   read_only=False, turn_cap=None):
+                   read_only=False, turn_cap=None, mcp_config=""):
         template = self.launch.replace("{model}", self.model)
         argv = shlex.split(template)
         extra = []
         if settings_path:
             extra += ["--settings", str(settings_path)]
+        if mcp_config:
+            extra += ["--mcp-config", str(mcp_config)]
         if system_extra:
             extra += ["--append-system-prompt", system_extra]
         cap = turn_cap if turn_cap is not None else (
@@ -1049,16 +1132,19 @@ class Engine:
         return argv + [prompt]
 
     def run(self, prompt, worktree, system_extra="", settings_path="", timeout=None,
-            plan=False, read_only=False, turn_cap=None):
+            plan=False, read_only=False, turn_cap=None, mcp_config="",
+            keep_secrets=False):
         argv = self.build_argv(prompt, system_extra, settings_path, plan=plan,
-                               read_only=read_only, turn_cap=turn_cap)
+                               read_only=read_only, turn_cap=turn_cap,
+                               mcp_config=mcp_config)
         limit = int(timeout or (self.plan_timeout if plan else self.timeout))
         log("engine: " + " ".join(shlex.quote(a) for a in argv[:-1]) +
             f" <prompt {len(prompt)} chars>")
         try:
             proc = subprocess.Popen(argv, cwd=worktree, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    text=True, start_new_session=True, env=clean_env())
+                                    text=True, start_new_session=True,
+                                    env=clean_env(keep_secrets=keep_secrets))
         except OSError as e:
             return EngineResult("error", f"engine command could not start: {e}")
         try:
@@ -1504,19 +1590,12 @@ class Tracker:
             return False
         return self.comment(issue, body)
 
-    def ensure_label(self, name):
-        """Return the team label id, creating the label once when it is missing."""
-        labels, _states = self.meta()
-        if labels.get(name):
-            return labels[name]
-        if self.dry_run or not self._team_id:
-            return None
-        label_id = self.linear.create_label(self._team_id, name)
-        labels[name] = label_id
-        return label_id
+    def claim_state(self, issue):
+        """Move an Errand to In Progress before any work (claim lock).
 
-    def claim(self, issue, marker, kind=""):
-        """Move an Errand to In Progress and leave the claim comment (claim lock)."""
+        Comments, labels and Documents go through the shared tool server
+        (LAG-1290); the claim lock is Nightly's own move, never a model tool.
+        """
         if self.dry_run:
             return False
         _labels, states = self.meta()
@@ -1524,54 +1603,18 @@ class Tracker:
         if not state_id:
             raise SetupError(f"Linear state {self.progress!r} not found")
         self.linear.update_issue(issue["id"], state_id=state_id)
-        body = f"{marker}\nNightly is working this Errand as {kind or 'an Errand'}."
-        self.comment_once(issue, marker, body)
         return True
 
-    def errand_result(self, issue, marker, body, label=ERRAND_DONE_LABEL):
-        """One Result comment, then `agent:done`. Kind labels are never removed."""
-        if self.dry_run:
-            return False
-        done_id = self.ensure_label(label)
-        if not done_id:
-            raise SetupError(f"could not find or create the label {label}")
-        current = [node.get("id") for node in
-                   ((issue.get("labels") or {}).get("nodes") or []) if node.get("id")]
-        current.append(done_id)
-        # Comment first: a failed label write leaves the issue In Progress, so the
-        # claim lock stops a second Result comment (never two).
-        posted = self.comment_once(issue, marker, f"{marker}\n{body}")
-        if posted:
-            self.linear.update_issue(issue["id"],
-                                     label_ids=list(dict.fromkeys(current)))
-        return posted
-
-    def errand_needs_info(self, issue, marker, body,
-                          label=NEEDS_INFO_LABEL):
-        """Post the exact questions, add `needs-info`, move back to Todo.
-
-        No `agent:done`: the issue waits for Alex's answer. A distinct marker
-        keeps a later re-run free to post its own Result comment.
-        """
+    def todo_state(self, issue):
+        """Move an Errand back to Todo after its questions."""
         if self.dry_run:
             return False
         _labels, states = self.meta()
-        label_id = self.ensure_label(label)
-        if not label_id:
-            raise SetupError(f"could not find or create the label {label}")
-        current = [node.get("id") for node in
-                   ((issue.get("labels") or {}).get("nodes") or []) if node.get("id")]
-        current.append(label_id)
-        posted = self.comment_once(issue, marker, f"{marker}\n{body}")
-        self.linear.update_issue(issue["id"], state_id=states.get(self.todo),
-                                 label_ids=list(dict.fromkeys(current)))
-        return posted
-
-    def errand_document(self, issue, title, content):
-        """One Linear Document for long Errand output; return its URL."""
-        if self.dry_run:
-            return ""
-        return self.linear.create_document(issue["id"], title, content)
+        state_id = states.get(self.todo)
+        if not state_id:
+            raise SetupError(f"Linear state {self.todo!r} not found")
+        self.linear.update_issue(issue["id"], state_id=state_id)
+        return True
 
     def stopped(self, issue, reason, pr_url="", draft=True):
         """The one Stopped outcome: ready-for-human, Todo, and a comment with the reason."""
@@ -2458,7 +2501,14 @@ def build_errand_prompt(plan, guardrails, kind=None):
     kinds = [kind] if kind is not None else [k for k in plan.kinds if not k.is_dev]
     parts = ["""You are Nightly, Alex's overnight agent. Work this Errand for information.
 There is no repo and no code: do not write files, run shell commands or change
-anything. Read-only web is allowed. Never send, publish or contact anyone."""]
+anything. Never send, publish or contact anyone.
+
+You have tools from the shared Heim tool server (their descriptions are their
+instructions). Use web_search and web_fetch for facts that may have changed, and
+give every source its URL and date. The server fixes which issue you work and
+enforces the Gates, so a refused call is a rule. Do not post comments or labels
+yourself: reply with the Result comment body and Nightly posts it through the
+server."""]
     if guardrails:
         parts.append("## Guardrails (Heim/guardrails)\n" + guardrails)
     for work in kinds:
@@ -2486,7 +2536,8 @@ To ask, put %s on its own first line, then the comment body: the exact
 questions (and, for outcome/explore, what the first pass found).""" % (
             "; ".join(stop_rules), NEEDS_INFO_SIGNAL))
     parts.append("""## Output
-Post exactly one Result comment in this shape:
+Write exactly one Result comment in this shape (Nightly posts it through the
+shared tool server):
 
 **Verdict:** one line with the bottom line.
 - 3 to 5 bullets with the facts that matter to Alex.
@@ -2547,7 +2598,8 @@ class Errand:
                  claim_marker="", result_marker="", done_label=ERRAND_DONE_LABEL,
                  needs_info_marker=NEEDS_INFO_MARKER,
                  needs_info_label=NEEDS_INFO_LABEL,
-                 dry_run=False, clock=datetime.now, end_at=None, log_fn=log):
+                 dry_run=False, clock=datetime.now, end_at=None, log_fn=log,
+                 tool_client=None, config=None):
         self.engine = engine
         self.tracker = tracker
         self.work_root = work_root
@@ -2561,6 +2613,8 @@ class Errand:
         self.clock = clock
         self.end_at = end_at
         self.log = log_fn
+        self.tool_client = tool_client
+        self.config = config or {}
 
     def guardrails(self, plan):
         parts = []
@@ -2599,69 +2653,91 @@ class Errand:
                      "post one Result comment and add agent:done")
             outcome.status = "dry-run"
             return outcome
+        client = self.tool_client
+        own_client = client is None
         try:
-            self.tracker.claim(plan.issue, self.claim_marker, label)
-        except Exception as e:
-            return self._fail(outcome, f"could not claim the issue: {e}")
-        turns, timeout = self.budget(plan)
-        root = Path(self.work_root).expanduser()
-        root.mkdir(parents=True, exist_ok=True)
-        sections, documents, questions = [], [], []
-        for kind in kinds:                       # Queue order, one call per Kind
-            prompt = build_errand_prompt(plan, guardrails, kind)
-            scratch = Path(tempfile.mkdtemp(
-                prefix=f"errand-{slug(plan.identifier)}-", dir=str(root)))
+            if client is None:
+                client = open_tool_client(plan, self.config)
             try:
-                result = self.engine.run(prompt, scratch, read_only=True,
-                                         timeout=timeout, turn_cap=turns)
-            finally:
-                shutil.rmtree(scratch, ignore_errors=True)
-            if result.status != "finished":
-                return self._fail(outcome, f"engine {result.status}")
-            body, document, needs_info = parse_errand_output(result.output or "")
-            if needs_info:
+                self.tracker.claim_state(plan.issue)
+                client.call_tool("linear_comment", {
+                    "body": f"{self.claim_marker}\n"
+                            f"Nightly is working this Errand as {label}."})
+            except Exception as e:
+                return self._fail(outcome, f"could not claim the issue: {e}")
+            turns, timeout = self.budget(plan)
+            root = Path(self.work_root).expanduser()
+            root.mkdir(parents=True, exist_ok=True)
+            sections, documents, questions = [], [], []
+            for kind in kinds:                   # Queue order, one call per Kind
+                prompt = build_errand_prompt(plan, guardrails, kind)
+                scratch = Path(tempfile.mkdtemp(
+                    prefix=f"errand-{slug(plan.identifier)}-", dir=str(root)))
+                config_path = scratch / "mcp.json"
+                config_path.write_text(json.dumps(
+                    mcp_config_for(plan, self.config), indent=2) + "\n")
+                try:
+                    result = self.engine.run(
+                        prompt, scratch, read_only=True, timeout=timeout,
+                        turn_cap=turns, mcp_config=str(config_path),
+                        keep_secrets=True)
+                finally:
+                    shutil.rmtree(scratch, ignore_errors=True)
+                if result.status != "finished":
+                    return self._fail(outcome, f"engine {result.status}")
+                body, document, needs_info = parse_errand_output(result.output or "")
+                if needs_info:
+                    if not body:
+                        return self._fail(
+                            outcome,
+                            "the model asked for information but asked no questions")
+                    questions.append((kind, body))
+                    break
                 if not body:
-                    return self._fail(
-                        outcome, "the model asked for information but asked no questions")
-                questions.append((kind, body))
-                break
-            if not body:
+                    return self._fail(outcome, "the model returned no Result comment")
+                sections.append((kind, body))
+                if document:
+                    documents.append((kind, document))
+
+            if questions:
+                parts = list(sections) + questions
+                body = _errand_sections(parts)
+                try:
+                    client.call_tool("linear_comment", {
+                        "body": f"{self.needs_info_marker}\n{body}"})
+                    client.call_tool("linear_label_add", {
+                        "label": self.needs_info_label})
+                    self.tracker.todo_state(plan.issue)
+                except Exception as e:
+                    return self._fail(outcome, f"could not post the questions: {e}")
+                outcome.status = "needs-info"
+                outcome.reason = "questions posted"
+                return outcome
+            if not sections:
                 return self._fail(outcome, "the model returned no Result comment")
-            sections.append((kind, body))
-            if document:
-                documents.append((kind, document))
 
-        if questions:
-            parts = list(sections) + questions
-            body = _errand_sections(parts)
+            body = _errand_sections(sections)
+            if documents:
+                title = clip(f"{plan.identifier}: {plan.title} - long output", 200)
+                content = "\n\n".join(f"## {kind.label}\n\n{text}"
+                                      for kind, text in documents)
+                try:
+                    url = client.call_tool("linear_document", {
+                        "title": title, "content": content})
+                except Exception as e:
+                    return self._fail(
+                        outcome, f"could not create the Linear Document: {e}")
+                body += f"\n\nLong output: [{title}]({url})"
             try:
-                self.tracker.errand_needs_info(
-                    plan.issue, self.needs_info_marker, body, self.needs_info_label)
+                client.call_tool("result_comment", {"body": body})
             except Exception as e:
-                return self._fail(outcome, f"could not post the questions: {e}")
-            outcome.status = "needs-info"
-            outcome.reason = "questions posted"
+                return self._fail(
+                    outcome, f"could not post the Result comment: {e}")
+            outcome.status = "done"
             return outcome
-        if not sections:
-            return self._fail(outcome, "the model returned no Result comment")
-
-        body = _errand_sections(sections)
-        if documents:
-            title = clip(f"{plan.identifier}: {plan.title} - long output", 200)
-            content = "\n\n".join(f"## {kind.label}\n\n{text}"
-                                  for kind, text in documents)
-            try:
-                url = self.tracker.errand_document(plan.issue, title, content)
-            except Exception as e:
-                return self._fail(outcome, f"could not create the Linear Document: {e}")
-            body += f"\n\nLong output: [{title}]({url})"
-        try:
-            self.tracker.errand_result(plan.issue, self.result_marker, body,
-                                       self.done_label)
-        except Exception as e:
-            return self._fail(outcome, f"could not post the Result comment: {e}")
-        outcome.status = "done"
-        return outcome
+        finally:
+            if own_client and client is not None:
+                client.close()
 
 
 class Night:
@@ -2670,7 +2746,7 @@ class Night:
     def __init__(self, config, queue, engine, gates, github, work_root, tracker=None,
                  clock=datetime.now, dry_run=False, issue=None, log_fn=log,
                  quota=None, sleep_fn=None, kinds=None, kindslib=None,
-                 guardrails_dir=None):
+                 guardrails_dir=None, tool_client=None):
         self.config = config
         self.queue = queue
         self.engine = engine
@@ -2708,6 +2784,7 @@ class Night:
                                         NEEDS_INFO_LABEL)
         self.guardrails_dir = (Path(guardrails_dir).expanduser() if guardrails_dir
                                else default_guardrails_dir(config))
+        self.tool_client = tool_client          # a fake in tests; None means the MCP server
         self.guides_dir = guides_dir_for(config)
         self.settings_path = claude_settings_path_for(config)
         self.planlib = load_planlib(config)
@@ -2789,7 +2866,7 @@ class Night:
             needs_info_marker=self.needs_info_marker,
             needs_info_label=self.needs_info_label,
             dry_run=self.dry_run, clock=self.clock, end_at=self.end_at,
-            log_fn=self.log)
+            log_fn=self.log, tool_client=self.tool_client, config=self.config)
         outcome = errand.run(plan)
         self.errands.append(outcome)
         if outcome.status == "done":
@@ -3176,6 +3253,12 @@ def main(argv=None):
         if not linear_key:
             log("setup error: LINEAR_API_KEY is not set in the secrets file")
             return 2
+        # The shared tool server and an Errand's Claude Code child inherit these
+        # from the process env; never write them to a file or a command line.
+        os.environ.setdefault("LINEAR_API_KEY", linear_key)
+        ollama_key = setting(env, "OLLAMA_API_KEY", "")
+        if ollama_key:
+            os.environ.setdefault("OLLAMA_API_KEY", ollama_key)
         registry = Registry(setting(env, "NIGHTLY_REGISTRY",
                                     config.get("registry") or default_registry_path()))
         linear = Linear(linear_key)

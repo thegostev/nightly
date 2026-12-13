@@ -261,6 +261,78 @@ class FakeLinear:
                             related["state"] = copy.deepcopy(issue["state"])
 
 
+class FakeToolClient:
+    """The shared tool server's interface, applied to the fake Linear (LAG-1290).
+
+    Nightly talks to the server through this seam; the server's own tests prove
+    the Gates. Here the writes land in FakeLinear, so the Night's outcomes are
+    still asserted where every other test asserts them.
+    """
+
+    TOOLS = [
+        ("web_search", "Search the web read-only and return results with source and date."),
+        ("web_fetch", "Fetch one URL read-only and return its text and links."),
+        ("linear_comment", "Post one comment on this Errand's own issue."),
+        ("linear_document", "Create one Linear Document on this Errand's own issue."),
+        ("linear_label_add", "Add one label to this Errand's own issue."),
+        ("result_comment", "Post the one Result comment and add agent:done."),
+    ]
+
+    def __init__(self, linear):
+        self.linear = linear
+        self.calls = []
+
+    def list_tools(self):
+        return [{"name": name, "description": description,
+                 "inputSchema": {"type": "object", "properties": {}}}
+                for name, description in self.TOOLS]
+
+    def call_tool(self, name, arguments=None):
+        arguments = arguments or {}
+        self.calls.append((name, dict(arguments)))
+        issue = self._issue()
+        if name == "linear_comment":
+            self.linear.create_comment(issue["id"], arguments["body"])
+            return "posted"
+        if name == "linear_label_add":
+            self._add_label(issue, arguments["label"])
+            return "added"
+        if name == "linear_document":
+            return self.linear.create_document(
+                issue["id"], arguments["title"], arguments["content"])
+        if name == "result_comment":
+            if any(nightly.RESULT_MARKER in body
+                   for body in self.linear.comments(issue["id"])):
+                return "already posted"
+            self.linear.create_comment(
+                issue["id"], f"{nightly.RESULT_MARKER}\n{arguments['body']}")
+            self._add_label(issue, nightly.ERRAND_DONE_LABEL)
+            return "posted"
+        if name in ("web_search", "web_fetch"):
+            return "web result (2026-03-14, example.com)"
+        raise AssertionError(f"unexpected tool call {name}")
+
+    def _issue(self):
+        for issue in self.linear.tickets:
+            names = {node["name"] for node in issue["labels"]["nodes"]}
+            if any(name.startswith("agent:")
+                   and name not in ("agent:dev", "agent:done") for name in names):
+                return issue
+        raise AssertionError("no Errand issue")
+
+    def _add_label(self, issue, name):
+        label_id = self.linear._labels.get(name)
+        if not label_id:
+            label_id = self.linear.create_label("team-lag", name)
+        current = [node["id"] for node in issue["labels"]["nodes"]]
+        if label_id not in current:
+            current.append(label_id)
+        self.linear.update_issue(issue["id"], label_ids=current)
+
+    def close(self):
+        pass
+
+
 class AdvancingClock:
     def __init__(self, start, step=timedelta(minutes=10)):
         self.current = start
@@ -394,6 +466,13 @@ if "--settings" in argv:
     with open(os.environ["FAKE_ENGINE_SETTINGS_LOG"], "w") as fh:
         fh.write(settings)
     note("settings " + ("deny" if '"deny"' in settings else "open"))
+if "--mcp-config" in argv:
+    config = open(argv[argv.index("--mcp-config") + 1]).read()
+    note("mcp " + ("heim-tools" if "heim-tools" in config else "other")
+         + " " + ("server.py" if "server.py" in config else "no-server")
+         + " " + ("LAG-2" if "LAG-2" in config else "no-issue"))
+    note("mcpkeys " + ("linearkey yes" if os.environ.get("LINEAR_API_KEY")
+                       else "linearkey no"))
 if "--append-system-prompt" in argv:
     extra = argv[argv.index("--append-system-prompt") + 1]
     note("system " + ("rules" if "keep changes small" in extra else "no-rules") +
@@ -733,7 +812,7 @@ claude_settings = {json.dumps(str(self.tmp / "claude-settings.json"))}
 """)
 
     def make_night(self, tickets, clock, dry_run=False, issue=None, quota=None,
-                   linear=None, kinds=None, guardrails=None):
+                   linear=None, kinds=None, guardrails=None, tool_client=None):
         self.linear = linear or FakeLinear(tickets)
         config = nightly.load_config(str(self.config_path))
         registry = nightly.Registry(str(self.registry_path))
@@ -747,7 +826,8 @@ claude_settings = {json.dumps(str(self.tmp / "claude-settings.json"))}
             quota=quota, sleep_fn=getattr(clock, "sleep", None),
             kinds=kinds if kinds is not None else kindslib.Kinds.from_file(REAL_KINDS),
             kindslib=kindslib,
-            guardrails_dir=guardrails or REAL_GUARDRAILS)
+            guardrails_dir=guardrails or REAL_GUARDRAILS,
+            tool_client=tool_client or FakeToolClient(self.linear))
         return night
 
     def gh_calls(self):
@@ -2470,8 +2550,9 @@ class ErrandTest(NightCase):
         self.assertIn("Which course URL should I use?", comments[0])
         self.assertEqual(self.result_comments("LAG-2"), [])
         updates = [write for write in self.linear.writes if write[0] == "update"]
-        self.assertIn("lbl-needs-info", updates[-1][3])
-        self.assertNotIn("lbl-done", updates[-1][3])
+        label_updates = [write for write in updates if write[3]]
+        self.assertIn("lbl-needs-info", label_updates[-1][3])
+        self.assertNotIn("lbl-done", label_updates[-1][3])
         self.assertEqual(updates[-1][2], "st-todo")     # ready for a re-run
         self.assertIn("needs-info", self.project_updates()[0][1])
 
@@ -2491,6 +2572,37 @@ class ErrandTest(NightCase):
         self.assertIn("lbl-done", [
             write[3] for write in self.linear.writes
             if write[0] == "update"][-1])
+
+    def test_an_errand_gets_the_shared_tool_server_config(self):
+        os.environ["FAKE_ENGINE_MODES"] = "LAG-2:errand"
+        os.environ["LINEAR_API_KEY"] = "test-linear-key"
+        self.addCleanup(os.environ.pop, "LINEAR_API_KEY", None)
+        night = self.make_night([self.errand()],
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        self.assertEqual(night.run(), 0)
+
+        lines = self.engine_lines()
+        self.assertIn("mcp heim-tools server.py LAG-2", lines)
+        self.assertIn("mcpkeys linearkey yes", lines)   # the server inherits it
+
+    def test_the_result_comment_goes_through_the_tool_server(self):
+        os.environ["FAKE_ENGINE_MODES"] = "LAG-2:errand"
+        tickets = [self.errand()]
+        fake = FakeLinear(tickets)
+        client = FakeToolClient(fake)
+        night = self.make_night(tickets,
+                                AdvancingClock(datetime(2026, 12, 13, 0, 1)),
+                                linear=fake, tool_client=client)
+        self.assertEqual(night.run(), 0)
+
+        names = [name for name, _ in client.calls]
+        self.assertIn("linear_comment", names)          # the claim comment
+        self.assertEqual(names.count("result_comment"), 1)
+        body = fake.comment_bodies["LAG-2"][-1]
+        self.assertIn(nightly.RESULT_MARKER, body)
+        self.assertIn("lbl-done", [
+            write[3] for write in fake.writes
+            if write[0] == "update" and write[3]][-1])
 
     def test_an_invalid_kinds_file_is_reported_and_runs_no_errand(self):
         bad = self.tmp / "bad-kinds.yaml"

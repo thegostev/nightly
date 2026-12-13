@@ -39,6 +39,14 @@ initiative = "Making"           # Tiers 2 and 3
 path = "~/Documents/Obsidian/Heim/agents/kinds.yaml"
 guardrails = "~/Documents/Obsidian/Heim/guardrails"
 
+[tools]
+# LAG-1290 / ADR 0003: one MCP tool server for every agent, with Gates in Heim.
+# An Errand gets `--mcp-config` pointing here; the server fixes the issue and
+# enforces guardrails/gates.yaml, so the model cannot widen its own permissions.
+server = "~/Documents/Obsidian/Heim/agents/tools/server.py"
+mcp_client = "~/Documents/Obsidian/Heim/agents/tools/mcp_client.py"
+gates = "~/Documents/Obsidian/Heim/guardrails/gates.yaml"
+
 [engine]
 model = "deepseek-v4.1-flash:cloud"
 # The whole launch line is config: `{model}` is filled in. Nightly appends the prompt,
