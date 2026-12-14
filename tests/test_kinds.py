@@ -545,5 +545,21 @@ class YamlSubsetTest(unittest.TestCase):
         self.assertEqual(data["title"], "Plan: next 3 actions")
 
 
+def test_invalid_nested_settings_and_duplicate_keys():
+    import pytest
+    for extra in ("  budget: {unknown: 1}", "  guardrails: [../secret]",
+                  "  gates: {web: write}", "  agents: [nightly, nightly]"):
+        with pytest.raises(kindslib.KindsError):
+            kindslib.Kinds(kindslib.parse_yaml(MINIMAL.replace("defaults:", "defaults:\n" + extra)))
+
+
+def test_one_brief_can_select_across_kinds_without_mutating_the_next_run():
+    kinds = kindslib.Kinds(kindslib.parse_yaml(EXAMPLES))
+    labels = ("agent:summarize", "agent:job-opening")
+    first = kinds.resolve(issue(*labels, description="## Agent brief\nblocks: [interview]"))
+    assert [[b.name for b in k.blocks] for k in first.plan.kinds] == [["interview"], ["notes"]]
+    assert kinds.resolve(issue(*labels)).plan.kinds[0].blocks[0].name == "decode"
+
+
 if __name__ == "__main__":
     unittest.main()

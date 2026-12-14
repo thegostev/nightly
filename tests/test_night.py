@@ -471,6 +471,8 @@ if "--mcp-config" in argv:
     note("mcp " + ("heim-tools" if "heim-tools" in config else "other")
          + " " + ("server.py" if "server.py" in config else "no-server")
          + " " + ("LAG-2" if "LAG-2" in config else "no-issue"))
+    note("web only" if "--web-only" in config and "--strict-mcp-config" in argv
+         and "--tools" in argv and not argv[argv.index("--tools") + 1] else "not isolated")
     note("mcpkeys " + ("linearkey yes" if os.environ.get("LINEAR_API_KEY")
                        else "linearkey no"))
 if "--append-system-prompt" in argv:
@@ -958,6 +960,14 @@ class QueueOrderTest(NightCase):
             [ticket("LAG-1", labels=("my-agent:dev",))]).collect()
         self.assertEqual(ranked, [])
         self.assertIn("no agent:dev label", skipped[0][1])
+
+    def test_dev_respects_all_hold_labels_even_when_named(self):
+        for label in ("needs-info", "wontfix", "agent:done"):
+            queue = self.queue_for([ticket("LAG-1", labels=("agent:dev", label))])
+            for issue_filter in (None, "LAG-1"):
+                ranked, skipped = queue.collect(issue_filter)
+                self.assertFalse(ranked)
+                self.assertIn(label, skipped[0][1])
 
     def test_parent_waits_for_its_children(self):
         parent = ticket("LAG-1", children=("LAG-2",))
@@ -2437,11 +2447,22 @@ class ErrandTest(NightCase):
 
         updates = [write for write in self.linear.writes if write[0] == "update"]
         self.assertEqual(updates[0][2], "st-progress")       # claimed
-        self.assertIn("lbl-done", updates[-1][3])
-        self.assertIn("lbl-summarize", updates[-1][3])       # Kind label kept
+        self.assertEqual(updates[-1][2], "st-todo")
+        labels = [change[3] for change in updates if change[3]][-1]
+        self.assertIn("lbl-done", labels)
+        self.assertIn("lbl-summarize", labels)       # Kind label kept
         self.assertEqual(self.engine_starts(), ["LAG-2"])
         self.assertTrue(any("Errand 1: LAG-2 (agent:summarize)" in line
                             for line in self.logs), self.logs)
+
+    def test_an_explicit_errand_still_uses_only_the_read_only_path(self):
+        os.environ["FAKE_ENGINE_MODES"] = "LAG-2:errand"
+        night = self.make_night([self.errand()], AdvancingClock(datetime(2026, 12, 13, 0, 1)),
+                                issue="LAG-2")
+        self.assertEqual(night.run(), 0)
+        self.assertFalse(night.outcomes)
+        self.assertEqual(len(self.result_comments("LAG-2")), 1)
+        self.assertEqual(self.linear.tickets[0]["state"]["type"], "unstarted")
 
     def test_the_result_comment_carries_the_agreed_shape(self):
         os.environ["FAKE_ENGINE_MODES"] = "LAG-2:errand"
@@ -2535,7 +2556,7 @@ class ErrandTest(NightCase):
         self.assertEqual(self.engine_starts(), ["LAG-2"])
         self.assertIn("lbl-done", [
             write[3] for write in self.linear.writes
-            if write[0] == "update"][-1])
+            if write[0] == "update" and write[3]][-1])
         self.assertIn("agent:job-opening", self.project_updates()[0][1])
 
     def test_the_agent_brief_picks_a_block_that_is_not_a_default(self):
@@ -2608,7 +2629,7 @@ class ErrandTest(NightCase):
         self.assertNotIn("A long section that does not fit", body)
         self.assertIn("lbl-done", [
             write[3] for write in self.linear.writes
-            if write[0] == "update"][-1])
+            if write[0] == "update" and write[3]][-1])
 
     def test_an_errand_gets_the_shared_tool_server_config(self):
         os.environ["FAKE_ENGINE_MODES"] = "LAG-2:errand"
@@ -2620,7 +2641,8 @@ class ErrandTest(NightCase):
 
         lines = self.engine_lines()
         self.assertIn("mcp heim-tools server.py LAG-2", lines)
-        self.assertIn("mcpkeys linearkey yes", lines)   # the server inherits it
+        self.assertIn("web only", lines)
+        self.assertIn("mcpkeys linearkey no", lines)   # only the runtime can write
 
     def test_the_result_comment_goes_through_the_tool_server(self):
         os.environ["FAKE_ENGINE_MODES"] = "LAG-2:errand"

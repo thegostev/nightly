@@ -2,7 +2,8 @@
 # Repos, their paths and their Gates live in the shared Registry with Familiar:
 # Heim/agents/repos.toml. There is deliberately no repo list in this file.
 
-registry = "~/Documents/Obsidian/Heim/agents/repos.toml"
+# By default, resolve shared files relative to this checkout. Uncomment to override.
+# registry = "~/Documents/Obsidian/Heim/agents/repos.toml"
 
 [night]
 start = "00:01"                 # when the Night may start
@@ -36,16 +37,16 @@ initiative = "Making"           # Tiers 2 and 3
 [kinds]
 # Shared with Familiar: the Kinds file, the resolver and the Guardrails live in Heim.
 # Errands start only after no dev Ticket is left in the Night.
-path = "~/Documents/Obsidian/Heim/agents/kinds.yaml"
-guardrails = "~/Documents/Obsidian/Heim/guardrails"
+# path = "~/Documents/Obsidian/Heim/agents/kinds.yaml"
+# guardrails = "~/Documents/Obsidian/Heim/guardrails"
 
 [tools]
 # LAG-1290 / ADR 0003: one MCP tool server for every agent, with Gates in Heim.
 # An Errand gets `--mcp-config` pointing here; the server fixes the issue and
 # enforces guardrails/gates.yaml, so the model cannot widen its own permissions.
-server = "~/Documents/Obsidian/Heim/agents/tools/server.py"
-mcp_client = "~/Documents/Obsidian/Heim/agents/tools/mcp_client.py"
-gates = "~/Documents/Obsidian/Heim/guardrails/gates.yaml"
+# server = "~/Documents/Obsidian/Heim/agents/tools/server.py"
+# mcp_client = "~/Documents/Obsidian/Heim/agents/tools/mcp_client.py"
+# gates = "~/Documents/Obsidian/Heim/guardrails/gates.yaml"
 
 [engine]
 model = "deepseek-v4.1-flash:cloud"
@@ -75,6 +76,6 @@ log_dir = "~/Library/Logs/nightly"
 lock = "~/Library/Application Support/nightly/lock"
 # Shared with Familiar: one Guide per language, next to the Registry.
 # The shared dev rules live in Heim/guardrails/dev.md.
-guides = "~/Documents/Obsidian/Heim/agents/guides"
+# guides = "~/Documents/Obsidian/Heim/agents/guides"
 claude_settings = "~/Library/Application Support/nightly/claude-settings.json"
 # planlib = "~/Documents/Obsidian/Heim/agents/planlib.py"   # default: next to the Registry

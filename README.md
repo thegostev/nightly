@@ -1,5 +1,15 @@
 # Nightly
 
+Nightly takes undelegated Errands after the dev queue clears.
+The shared `Heim/agents/kinds.yaml` selects job-opening, summarize, research and
+freestyle Blocks. A description can override them under `## Agent brief`.
+The model has read-only web tools. The runtime claims the issue and posts one
+result through Heim MCP. It returns the issue to Todo with `agent:done` or
+`needs-info`. Remove the marker to allow another pass. For web access set
+`OLLAMA_API_KEY` in the service environment. See
+[the Kind guide](../../linear/kinds-yaml-guide.md).
+
+
 Nightly is Alex's overnight developer. Every night at 00:01 an Apple Shortcut starts
 it in one Rex session. It asks Linear for the best ready Ticket, works it in a fresh
 work copy with Claude Code headless on Ollama, runs the repo's Gates, opens a PR, and
@@ -19,7 +29,7 @@ Shortcut (00:01) -> bin/start.sh -> rex new nightly-MMDD --keep-open -> nightly.
   window:    start/end from nightly.toml; no new Attempt with < 45 min left
   quota:     /api/balance before every Attempt; weekly usage past the cap ends the Night
   pick:      ask Linear before every Attempt (no local queue)
-             team LAG, ready-for-agent, Backlog/Todo, no ready-for-human,
+             team LAG, agent:dev, Backlog/Todo, no ready-for-human,
              not delegated, no open blockers, no open children
              Paused Tickets first (found by the <!-- nightly:paused --> comment),
              then Tier (Maintenance; open Making; closed Making; other),
@@ -74,7 +84,7 @@ Shortcut (00:01) -> bin/start.sh -> rex new nightly-MMDD --keep-open -> nightly.
 
 `--dry-run` does everything except push and Linear writes, and prints the Night report.
 `--pick-only` prints the ranked queue (Paused Tickets first) with every skip reason.
-`--issue LAG-n` runs one Ticket by hand.
+`--issue LAG-n` limits selection to one eligible Ticket or Errand.
 
 ## Files
 

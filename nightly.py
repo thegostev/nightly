@@ -381,15 +381,14 @@ def load_mcp_client(config=None):
     return module
 
 
-def tool_server_argv(plan, config=None):
+def tool_server_argv(plan, config=None, *, web_only=False):
     """The one server process for this Errand: its issue, Gates and extra gates."""
     argv = [sys.executable, str(tool_server_path(config)),
             "--issue", plan.issue.get("id") or "",
             "--identifier", plan.identifier,
             "--gates", str(gates_path(config)),
             "--linear-url", LINEAR_API]
-    if plan.extra_gates:
-        argv += ["--extra-gates", ",".join(plan.extra_gates)]
+    argv += plan.server_args("nightly", web_only=web_only)
     return argv
 
 
@@ -397,7 +396,7 @@ def mcp_config_for(plan, config=None):
     """The `--mcp-config` Claude Code loads for an Errand (no secrets in the file)."""
     return {"mcpServers": {"heim-tools": {
         "command": sys.executable,
-        "args": tool_server_argv(plan, config)[1:]}}}
+        "args": tool_server_argv(plan, config, web_only=True)[1:]}}}
 
 
 def open_tool_client(plan, config=None):
@@ -888,6 +887,7 @@ class Queue:
         self.human = self.cfg.get("human_label", "ready-for-human")
         self.maintenance = self.cfg.get("maintenance_project", "Maintenance & Enablement")
         self.initiative = self.cfg.get("initiative", "Making")
+        self.kinds = None
         self.last_issues = []                # the last Linear read, for Errands
 
     def tier(self, issue):
@@ -918,7 +918,7 @@ class Queue:
                              "not found in Backlog or Todo", False)]
         ranked, skipped = [], []
         for issue in issues:
-            reason = self.skip_reason(issue, issue_filter)
+            reason = self.skip_reason(issue)
             if reason:
                 if reason.startswith("open children") and issue.get("id"):
                     # A split parent is repaired and closed from its recorded plan
@@ -955,17 +955,19 @@ class Queue:
                                    t.issue.get("createdAt") or "", t.identifier))
         return ranked, skipped
 
-    def skip_reason(self, issue, issue_filter=None):
-        ident = issue.get("identifier", "")
-        if issue_filter:
-            return None       # --issue runs the Ticket by hand, filters bypassed
+    def skip_reason(self, issue):
         if state_type(issue) not in OPEN_STATES:
             return f"state {state_type(issue) or 'unknown'} is not Backlog or Todo"
         labels = label_names(issue)
         if self.ready not in labels:
             return f"no {self.ready} label"
-        if self.human in labels:
-            return f"has {self.human}"
+        for hold in (self.human, ERRAND_DONE_LABEL, NEEDS_INFO_LABEL, "wontfix"):
+            if hold in labels:
+                return f"has {hold}"
+        if self.kinds is not None:
+            resolution = self.kinds.resolve(issue)
+            if not resolution.ok or not resolution.plan.is_dev:
+                return resolution.skip or "not queued for dev"
         if issue.get("delegate"):
             return "delegated to another agent"
         blockers = [node["issue"]["identifier"]
@@ -1115,6 +1117,9 @@ class Engine:
             extra += ["--settings", str(settings_path)]
         if mcp_config:
             extra += ["--mcp-config", str(mcp_config)]
+        if read_only:
+            extra += ["--strict-mcp-config", "--tools", "", "--disable-slash-commands",
+                      "--no-session-persistence", "--setting-sources", ""]
         if system_extra:
             extra += ["--append-system-prompt", system_extra]
         cap = turn_cap if turn_cap is not None else (
@@ -1137,11 +1142,15 @@ class Engine:
         limit = int(timeout or (self.plan_timeout if plan else self.timeout))
         log("engine: " + " ".join(shlex.quote(a) for a in argv[:-1]) +
             f" <prompt {len(prompt)} chars>")
+        env = clean_env(keep_secrets=keep_secrets)
+        if read_only:
+            for key in ("LINEAR_API_KEY", "LINEAR_ACCESS_TOKEN", "NIGHTLY_ENV"):
+                env.pop(key, None)
         try:
             proc = subprocess.Popen(argv, cwd=worktree, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     text=True, start_new_session=True,
-                                    env=clean_env(keep_secrets=keep_secrets))
+                                    env=env)
         except OSError as e:
             return EngineResult("error", f"engine command could not start: {e}")
         try:
@@ -2664,7 +2673,10 @@ class Errand:
         own_client = client is None
         try:
             if client is None:
-                client = open_tool_client(plan, self.config)
+                try:
+                    client = open_tool_client(plan, self.config)
+                except Exception as e:
+                    return self._fail(outcome, f"could not open the tool server: {e}")
             try:
                 self.tracker.claim_state(plan.issue)
                 client.call_tool("linear_comment", {
@@ -2672,11 +2684,11 @@ class Errand:
                             f"Nightly is working this Errand as {label}."})
             except Exception as e:
                 return self._fail(outcome, f"could not claim the issue: {e}")
-            turns, timeout = self.budget(plan)
             root = Path(self.work_root).expanduser()
             root.mkdir(parents=True, exist_ok=True)
             sections, documents, questions = [], [], []
             for kind in kinds:                   # Queue order, one call per Kind
+                turns, timeout = self.budget(plan)
                 prompt = build_errand_prompt(plan, guardrails, kind)
                 scratch = Path(tempfile.mkdtemp(
                     prefix=f"errand-{slug(plan.identifier)}-", dir=str(root)))
@@ -2737,6 +2749,8 @@ class Errand:
                 body += f"\n\nLong output: [{title}]({url})"
             try:
                 client.call_tool("result_comment", {"body": body})
+                # Release the claim only after the finish label is in place.
+                self.tracker.todo_state(plan.issue)
             except Exception as e:
                 return self._fail(
                     outcome, f"could not post the Result comment: {e}")
@@ -3067,6 +3081,8 @@ class Night:
                 self.log("Brake: " + self.end_reason)
                 exit_code = 1
                 break
+            self._load_kinds()
+            self.queue.kinds = self.kinds
             ranked, skipped = self.queue.collect(self.issue, self.split_parents)
             for issue, reason, unroutable in skipped:
                 ident = issue.get("identifier", "?")
@@ -3261,7 +3277,7 @@ def main(argv=None):
         if not linear_key:
             log("setup error: LINEAR_API_KEY is not set in the secrets file")
             return 2
-        # The shared tool server and an Errand's Claude Code child inherit these
+        # Only the runtime MCP client inherits the Linear key. Web tools use Ollama
         # from the process env; never write them to a file or a command line.
         os.environ.setdefault("LINEAR_API_KEY", linear_key)
         ollama_key = setting(env, "OLLAMA_API_KEY", "")
