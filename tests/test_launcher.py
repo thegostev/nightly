@@ -99,6 +99,27 @@ class LauncherTest(unittest.TestCase):
         call = self.rex_calls()[0]
         self.assertEqual(call[-3:], ["--dry-run", "--issue", "LAG-1"])
 
+    def test_finds_rex_in_app_bundle_when_not_on_path(self):
+        bundle = (self.tmp / "Library" / "Application Support"
+                  / "com.superlogical.rex" / "RexServer" / "Versions" / "Current"
+                  / "Rex Server.app" / "Contents" / "MacOS")
+        bundle.mkdir(parents=True)
+        rex = bundle / "rex"
+        rex.write_text(REX)
+        rex.chmod(0o755)
+        env = dict(os.environ, HOME=str(self.tmp),
+                   PATH="/usr/bin:/bin:/usr/sbin:/sbin",
+                   FAKE_REX_LOG=str(self.rex_log),
+                   NIGHTLY_ENV=str(self.env_file),
+                   NIGHTLY_LOCK=str(self.lock),
+                   NIGHTLY_LOG_DIR=str(self.tmp / "logs"),
+                   NIGHTLY_CONFIG=str(ROOT / "nightly.toml"))
+        env.pop("REX", None)
+        result = subprocess.run([str(START)], capture_output=True, text=True,
+                                env=env, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.rex_calls()[0][0], "new")
+
 
 if __name__ == "__main__":
     unittest.main()

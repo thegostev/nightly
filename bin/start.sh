@@ -15,7 +15,9 @@
 # with `rex wait -s nightly-MMDD`.
 set -uo pipefail
 
-# Shortcuts starts this script with a minimal PATH; Rex lives in Homebrew.
+# Shortcuts starts this script with a minimal PATH. Add the usual Homebrew and
+# user bin dirs; the Rex CLI itself is resolved in step 4 (it is not on PATH
+# outside a Rex terminal session).
 export PATH="$PATH:/opt/homebrew/bin:$HOME/.local/bin"
 
 HERE="${0:A:h:h}"
@@ -62,7 +64,21 @@ then
 fi
 
 # 4. Rex is the only way the Night runs: one named session, kept open.
-command -v rex >/dev/null 2>&1 || fail "rex is not on PATH. Nothing done."
+# The CLI ships inside the RexServer app bundle and is on PATH only inside a
+# Rex terminal; the Shortcut runs with a system PATH. REX wins, then PATH,
+# then the bundle (Current, else any installed version).
+REX="${REX:-}"
+if [[ -z "$REX" ]]; then
+  REX=$(command -v rex 2>/dev/null || true)
+fi
+if [[ -z "$REX" ]]; then
+  for candidate in \
+    "$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex" \
+    "$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions"/*"/Rex Server.app/Contents/MacOS/rex"(N); do
+    if [[ -x "$candidate" ]]; then REX="$candidate"; break; fi
+  done
+fi
+[[ -n "$REX" ]] || fail "rex is not on PATH and not in the Rex app bundle. Nothing done."
 mkdir -p "$LOG_DIR"
 NIGHT_ID="nightly-$(date +%m%d)"
 
@@ -71,7 +87,7 @@ export NIGHTLY_CONFIG="$CONFIG"
 export NIGHTLY_LOCK="$LOCK"
 export NIGHTLY_LOG_DIR="$LOG_DIR"
 
-rex new "$NIGHT_ID" --keep-open --cwd "$HERE" \
+"$REX" new "$NIGHT_ID" --keep-open --cwd "$HERE" \
   --env NIGHTLY_ENV --env NIGHTLY_CONFIG --env NIGHTLY_LOCK --env NIGHTLY_LOG_DIR \
   -- "$PY" "$HERE/nightly.py" "$@"
 rc=$?
