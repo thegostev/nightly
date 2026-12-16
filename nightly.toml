@@ -49,7 +49,7 @@ initiative = "Making"           # Tiers 2 and 3
 # gates = "~/Documents/Obsidian/Heim/guardrails/gates.yaml"
 
 [engine]
-model = "deepseek-v4.1-flash:cloud"
+model = "deepseek-v4.1-flash:1214-cloud"
 # The whole launch line is config: `{model}` is filled in. Nightly appends the prompt,
 # the shared Guides and the deny-list settings file.
 launch = "ollama launch claude --model {model} --yes -- --permission-mode bypassPermissions -p"

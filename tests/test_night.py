@@ -1066,13 +1066,13 @@ class PickOnlyTest(NightCase):
 class EngineCommandTest(unittest.TestCase):
     def test_the_engine_call_is_claude_code_via_ollama(self):
         engine = nightly.Engine({
-            "model": "deepseek-v4.1-flash:cloud",
+            "model": "deepseek-v4.1-flash:1214-cloud",
             "launch": "ollama launch claude --model {model} --yes -- "
                       "--permission-mode bypassPermissions -p",
         })
         argv = engine.build_argv("PROMPT", "RULES", "/tmp/settings.json")
         self.assertEqual(argv[:7], ["ollama", "launch", "claude", "--model",
-                                    "deepseek-v4.1-flash:cloud", "--yes", "--"])
+                                    "deepseek-v4.1-flash:1214-cloud", "--yes", "--"])
         self.assertIn("--permission-mode", argv)
         self.assertEqual(argv[argv.index("--settings") + 1], "/tmp/settings.json")
         self.assertEqual(argv[argv.index("--append-system-prompt") + 1], "RULES")

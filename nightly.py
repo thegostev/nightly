@@ -1098,7 +1098,7 @@ class Engine:
 
     def __init__(self, cfg=None):
         cfg = cfg or {}
-        self.model = cfg.get("model", "deepseek-v4.1-flash:cloud")
+        self.model = cfg.get("model", "deepseek-v4.1-flash:1214-cloud")
         self.launch = cfg.get("launch") or DEFAULT_LAUNCH
         self.timeout = int(float(cfg.get("time_cap_minutes", 90)) * 60)
         self.turn_cap = int(cfg.get("turn_cap", 150))
