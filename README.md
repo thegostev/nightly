@@ -204,3 +204,28 @@ still has to capture the real quota-out text from Claude Code.
   never merges. The deploy and Smoke commands are read from each repo's Registry entry.
 - A Stopped Ticket is not retried that Night: it gets `ready-for-human`, moves to Todo
   and is skipped by the next Queue query.
+
+### Meta inference fallback
+
+Ollama remains primary. If its session quota is exhausted (with a verified
+remaining Night/weekly allowance), or the engine returns a recognized upstream
+rate-limit/availability error, Nightly can invoke the existing Mac launcher
+`~/.local/bin/claude-meta` with `muse-ember-1.1`. The launcher loads its key
+from macOS Keychain; no new API secret goes in the configuration or logs.
+The same Work copy, system rules, settings, and read-only/MCP restrictions are
+used; after an interrupted dev call, the fallback is told to inspect commits
+and current files before continuing. Meta has at most 20 turns per launch and
+shares the original engine call's wall-clock deadline.
+
+`engine.meta_fallback` can disable it. `engine.meta_max_calls` defaults to 6
+launches per Night (counted persistently beside the Night budget ledger);
+`engine.meta_turn_cap` defaults to 20. These are execution limits, not a
+currency estimate. An exhausted Meta budget returns to the ordinary quota
+wait/error path. Meta failures do not recurse. The 8-point Night budget, 70%
+weekly cap, and inability to verify the Ollama ledger still stop the entire
+Night, as do the existing PR limits and Gates. An unavailable balance endpoint
+is therefore not bypassed by failover. Shared web tools still require Ollama.
+
+Before deployment, verify the existing `claude-meta` launcher and Keychain
+access from the actual unattended scheduler context. Run one read-only
+supervised fallback and verify its ledger and log before a production Night.
