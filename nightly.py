@@ -1229,9 +1229,9 @@ class Engine:
     def _run_provider(self, prompt, worktree, system_extra="", settings_path="", timeout=None,
                       plan=False, read_only=False, turn_cap=None, mcp_config="",
                       keep_secrets=False, *, meta=False):
+        # The wrapper checked the budget immediately before selecting this provider.
+        # Polling below still enforces the hard stop throughout its process lifetime.
         budget = getattr(self, "night_budget", None)
-        if budget and budget.check():
-            return EngineResult("budget", budget.reason)
         argv = self.build_argv(prompt, system_extra, settings_path, plan=plan,
                                read_only=read_only, turn_cap=turn_cap,
                                mcp_config=mcp_config, meta=meta)
