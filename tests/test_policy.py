@@ -230,4 +230,9 @@ class SchedulerTests(harness.NightCase):
         self.assertEqual(n.run(), 0)
         self.assertEqual(len(self.pr_creates()), 10)
         self.assertIn("10/10 regular, 2 drafts", n.end_reason)
-        self.assertEqual(len(n.skipped), 1)
+        # Raw observations also include previously attempted tickets on the
+        # next Linear read. The morning report excludes those from Skipped.
+        report = self.project_updates()[0][1]
+        self.assertIn("**Awaiting review (10)**", report)
+        self.assertIn("**Skipped (1)**", report)
+        self.assertIn("LAG-11", report.split("**Skipped (1)**")[1])
