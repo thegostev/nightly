@@ -5,7 +5,7 @@ Pauses, split big Tickets, and leave one Night report in the morning.
 Flow:
   bin/start.sh -> one Rex session `nightly-MMDD` -> this supervisor
   -> before every Attempt asks Linear for the best ready Ticket (no local queue)
-  -> ranks Paused Tickets first, then Tier, then Linear priority, then age
+  -> resumes Pauses, finishes runnable siblings, then uses Tier, priority and age
   -> routes it through the shared Registry (Heim/agents/repos.toml)
   -> makes a fresh Work copy from origin/main on a new branch (or the Paused branch)
   -> plans first: one read-only JSON call, validated by Heim/agents/planlib.py
@@ -50,6 +50,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, time as dtime, timedelta
 from pathlib import Path
 
+from nightly_policy import Capacity, NightBudget, feature_order
+
 HERE = Path(__file__).resolve().parent
 DEFAULT_CONFIG = HERE / "nightly.toml"
 DEFAULT_ENV = Path("~/.secrets/nightly.env")
@@ -78,7 +80,6 @@ SPLIT_SIGNAL = "NIGHTLY_SPLIT:"
 PLAN_SIGNAL = "NIGHTLY_PLAN"
 UNIT_TAG = "nightly:unit"              # machine line in a Sub-ticket description (ADR 0013)
 PLAN_UNITS_TAG = "nightly:plan-units"  # machine line in the parent's plan comment (ADR 0014)
-DEFAULT_MAX_OPEN_PRS = 3             # unmerged Nightly PRs per repo (ADR 0013)
 DEFAULT_PLAN_TURN_CAP = 30           # the plan call reads; it needs far fewer turns than work
 DEFAULT_PLAN_TIME_CAP_MINUTES = 10
 DEFAULT_PLAN_DISALLOWED = ["Bash", "Edit", "MultiEdit", "Write", "NotebookEdit"]
@@ -811,8 +812,9 @@ class Quota:
         return self._data or {}
 
     def _limit(self, name):
-        included = self._data_or_refresh().get("included") or {}
-        return included.get(name) or {}
+        included = self._data_or_refresh().get("included")
+        value = included.get(name) if isinstance(included, dict) else None
+        return value if isinstance(value, dict) else {}
 
     def session_remaining(self):
         value = self._limit("session").get("remaining_percent")
@@ -953,7 +955,7 @@ class Queue:
         ranked.sort(key=lambda t: (0 if t.paused else (1 if t.issue.get("_prefer") else 2),
                                    t.tier, t.priority if t.priority else 5,
                                    t.issue.get("createdAt") or "", t.identifier))
-        return ranked, skipped
+        return feature_order(ranked, self.last_issues, None), skipped
 
     def skip_reason(self, issue):
         if state_type(issue) not in OPEN_STATES:
@@ -1136,6 +1138,9 @@ class Engine:
     def run(self, prompt, worktree, system_extra="", settings_path="", timeout=None,
             plan=False, read_only=False, turn_cap=None, mcp_config="",
             keep_secrets=False):
+        budget = getattr(self, "night_budget", None)
+        if budget and budget.check():
+            return EngineResult("budget", budget.reason)
         argv = self.build_argv(prompt, system_extra, settings_path, plan=plan,
                                read_only=read_only, turn_cap=turn_cap,
                                mcp_config=mcp_config)
@@ -1153,15 +1158,26 @@ class Engine:
                                     env=env)
         except OSError as e:
             return EngineResult("error", f"engine command could not start: {e}")
-        try:
-            out, _ = proc.communicate(timeout=limit)
-        except subprocess.TimeoutExpired:
+        deadline = time.monotonic() + limit
+        while True:
+            left = max(0, deadline - time.monotonic())
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                pass
-            out, _ = proc.communicate()
-            return EngineResult("timed-out", clip_tail(out, 20000))
+                out, _ = proc.communicate(timeout=min(left, budget.poll) if budget else left)
+                if budget:
+                    budget.check()
+                break
+            except subprocess.TimeoutExpired:
+                exhausted = budget and budget.check()
+                if not exhausted and time.monotonic() < deadline:
+                    continue
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                out, _ = proc.communicate()
+                if exhausted:
+                    return EngineResult("budget", budget.reason)
+                return EngineResult("timed-out", clip_tail(out, 20000))
         if proc.returncode != 0 and re.search(r"reached max turns|max turns", out, re.I):
             return EngineResult("turn-cap", clip_tail(out, 20000))
         if proc.returncode != 0 and QUOTA_OUT.search(out):
@@ -1518,23 +1534,29 @@ class GitHub:
         url = out.strip().splitlines()[-1] if code == 0 and out.strip() else ""
         return PrResult(url=url) if url.startswith("http") else PrResult()
 
-    def open_nightly_prs(self, entry, cwd=None):
-        """How many Nightly PRs are open in a repo; None when gh cannot tell."""
-        repo = str(entry.get("github") or "").strip()
-        if not repo:
-            return None
+    def open_nightly_prs(self, entry):
+        # --repo needs no checkout, even if the configured work path is absent.
+        repo = entry["github"]
         code, out = run(["gh", "pr", "list", "--repo", repo, "--state", "open",
-                         "--json", "headRefName"], cwd, timeout=60)
-        if code != 0:
+                         "--limit", "500", "--json", "headRefName,isDraft,files,changedFiles"],
+                        timeout=60)
+        if code:
             return None
         try:
-            rows = json.loads(out or "[]")
-        except ValueError:
+            rows = json.loads(out)
+            if not isinstance(rows, list) or len(rows) >= 500:
+                return None
+            result = []
+            for row in rows:
+                if not row["headRefName"].startswith("nightly/"):
+                    continue
+                if type(row["isDraft"]) is not bool or len(row["files"]) != row["changedFiles"]:
+                    return None
+                row["paths"] = {f["path"] for f in row["files"]}
+                result.append(row)
+            return result
+        except (ValueError, KeyError, TypeError, AttributeError):
             return None
-        if not isinstance(rows, list):
-            return None
-        return sum(1 for row in rows
-                   if str((row or {}).get("headRefName", "")).startswith("nightly/"))
 
     def wait_checks(self, wc, url):
         code, out = run(["gh", "pr", "checks", url, "--watch", "--fail-fast"],
@@ -1620,7 +1642,7 @@ class Tracker:
         self.linear.update_issue(issue["id"], state_id=state_id)
         return True
 
-    def stopped(self, issue, reason, pr_url="", draft=True):
+    def stopped(self, issue, reason, pr_url="", draft=True, pushed_branch=""):
         """The one Stopped outcome: ready-for-human, Todo, and a comment with the reason."""
         if self.dry_run:
             return
@@ -1634,6 +1656,8 @@ class Tracker:
             body += f"\n\nThe work is kept in draft PR {pr_url}."
         elif pr_url:
             body += f"\n\nSee PR {pr_url}."
+        elif pushed_branch:
+            body += f"\n\nWork is preserved on the pushed branch `{pushed_branch}`."
         else:
             body += "\n\nNo change was pushed."
         self.linear.update_issue(issue["id"], state_id=states.get(self.todo),
@@ -1644,7 +1668,8 @@ class Tracker:
         """A Shipped comment; a merged Ticket also moves to Done."""
         if self.dry_run:
             return False
-        body = f"{SHIPPED_MARKER}\nNightly shipped this Ticket: {pr_url}"
+        action = "shipped this Ticket" if done else "opened a PR for review"
+        body = f"{SHIPPED_MARKER}\nNightly {action}: {pr_url}"
         if note:
             body += f"\n\n{note}"
         elif done:
@@ -1888,6 +1913,7 @@ class Attempt:
         self.end_at = end_at
         self.sleep = sleep_fn or time.sleep
         self.log = log_fn or log
+        self.capacity = None
         self.gate_cfg = config.get("gates") or {}
         self.github_cfg = config.get("github") or {}
         self.split_cfg = config.get("splitting") or {}
@@ -1926,6 +1952,8 @@ class Attempt:
         return result
 
     def _failure(self, ticket, wc, result, note, pr_url=""):
+        if result.status == "budget":
+            return self.pause(ticket, wc, result.output, "night")
         if result.status == "quota-out":
             if self.quota is not None:
                 self.quota.refresh()
@@ -1952,26 +1980,35 @@ class Attempt:
     def stop(self, ticket, wc, reason, pr_url=""):
         """Stopped: keep the work (draft PR), then write the one Linear outcome."""
         pr = pr_url
+        pushed_branch = ""
         if not self.dry_run and wc is not None:
             if self.commits_ahead(wc) and not pr:
                 code, out = self.github.push(wc)
                 if code != 0:
                     reason += "; push failed: " + clip(out, 300)
                 else:
+                    pushed_branch = wc.branch
                     existing = self.github.find_pr(wc, wc.branch)
                     if existing.url:
                         pr = existing.url
                     else:
                         title = f"Fixes {ticket.identifier}: {ticket.title}"[:140]
                         body = pr_body(ticket, wc, "", draft_note=reason)
-                        made = self.github.create_pr(wc, title, body, draft=True)
+                        refusal = ""
+                        if self.capacity:
+                            self.capacity.refresh()
+                            refusal = self.capacity.refusal(ticket, draft=True)
+                        if refusal:
+                            made = PrResult(error=f"{refusal}, pushed branch {wc.branch}")
+                        else:
+                            made = self.github.create_pr(wc, title, body, draft=True)
                         if made.url:
                             pr = made.url
                         else:
                             reason += "; draft PR failed: " + clip(made.error, 300)
         if self.tracker is not None:
             try:
-                self.tracker.stopped(ticket.issue, reason, pr)
+                self.tracker.stopped(ticket.issue, reason, pr, pushed_branch=pushed_branch)
             except Exception as e:      # a Linear hiccup must not end the Night
                 log(f"{ticket.identifier}: could not write the Stopped outcome: {e}")
         branch = wc.branch if wc is not None else ""
@@ -2261,6 +2298,12 @@ class Attempt:
                                 note=f"split this Ticket after the work did not fit "
                                      f"({clip(reason, 200)})")
 
+    def defer(self, ticket, wc, reason):
+        """Keep commits and a resume marker without ending the rest of the Night."""
+        outcome = self.pause(ticket, wc, reason, "night")
+        outcome.pause_kind = "deferred"
+        return outcome
+
     def _after_engine(self, ticket, wc, result, system_extra):
         if result.status != "finished":
             return self._failure(ticket, wc, result, "the Attempt")
@@ -2285,6 +2328,14 @@ class Attempt:
             return self._split(ticket, wc, gate.reason, system_extra)
         if not gate.ok:
             return self.stop(ticket, wc, gate.reason)
+        if self.capacity:
+            self.capacity.refresh()
+            code, names = git(["diff", "--no-renames", "--name-only", "-z",
+                               "origin/main...HEAD"], wc.path)
+            refusal = ("cannot verify changed files" if code else
+                       self.capacity.refusal(ticket, names.split("\0")))
+            if refusal:
+                return self.defer(ticket, wc, refusal)
         if self.dry_run:
             return self.outcome(ticket, "dry-run",
                                 "gates passed; nothing was pushed", branch=wc.branch)
@@ -2459,6 +2510,10 @@ class Attempt:
             if finished is not None:
                 return self._finish(finished, wc, ticket)
             ticket.unit = units[0]
+            if self.capacity:
+                refusal = self.capacity.refusal(ticket, ticket.unit["files"])
+                if refusal:
+                    return self._finish(self.defer(ticket, wc, refusal), wc, ticket)
         setup = ticket.entry.get("setup")
         if isinstance(setup, str) and setup.strip():
             code, out = run([SHELL, "-lc", setup], wc.path, timeout=900,
@@ -2497,10 +2552,11 @@ def parse_hhmm(value, name):
 class ErrandOutcome:
     ticket: str
     kind: str
-    status: str                 # done | error | dry-run
+    status: str                 # done | error | needs-info | dry-run
     reason: str = ""
     title: str = ""
     url: str = ""
+    claimed: bool = False
 
 
 def build_errand_prompt(plan, guardrails, kind=None):
@@ -2679,6 +2735,7 @@ class Errand:
                     return self._fail(outcome, f"could not open the tool server: {e}")
             try:
                 self.tracker.claim_state(plan.issue)
+                outcome.claimed = True
                 client.call_tool("linear_comment", {
                     "body": f"{self.claim_marker}\n"
                             f"Nightly is working this Errand as {label}."})
@@ -2702,6 +2759,13 @@ class Errand:
                         keep_secrets=True)
                 finally:
                     shutil.rmtree(scratch, ignore_errors=True)
+                if result.status == "budget":
+                    # No Result has been sent yet. Release only this Night's claim.
+                    try:
+                        self.tracker.todo_state(plan.issue)
+                    except Exception as e:
+                        return self._fail(outcome, f"budget pause, claim release failed: {e}")
+                    return self._fail(outcome, result.output)
                 if result.status != "finished":
                     return self._fail(outcome, f"engine {result.status}")
                 body, document, needs_info = parse_errand_output(result.output or "")
@@ -2809,28 +2873,13 @@ class Night:
         self.guides_dir = guides_dir_for(config)
         self.settings_path = claude_settings_path_for(config)
         self.planlib = load_planlib(config)
-        self.open_prs = {}            # repo -> last known open Nightly PRs
-        self.night_prs = {}           # repo -> PRs opened this Night (fallback)
-        self.pr_cap = int((config.get("gates") or {}).get(
-            "max_open_prs", DEFAULT_MAX_OPEN_PRS))
-        report_cfg = config.get("report") or {}
-        self.project_id = report_cfg.get("project_id", "")
-
-    def _open_prs(self, ticket):
-        """Unmerged Nightly PRs in the repo, cached for the Night."""
-        if ticket.repo in self.open_prs:
-            return self.open_prs[ticket.repo]
-        count = self.github.open_nightly_prs(
-            ticket.entry, Path(str(ticket.entry.get("path") or "")).expanduser())
-        if count is None:
-            count = self.night_prs.get(ticket.repo, 0)
-        self.open_prs[ticket.repo] = count
-        return count
-
-    def _note_new_pr(self, repo):
-        self.night_prs[repo] = self.night_prs.get(repo, 0) + 1
-        if repo in self.open_prs:
-            self.open_prs[repo] += 1
+        self.capacity = Capacity(queue.registry, github, config.get("gates") or {})
+        self.active_parent = None
+        self.budget = None
+        self.fallback = (config.get("kinds") or {}).get("fallback_when_deferred", True)
+        self.errand_candidates = set()
+        self.suppressed = ""
+        self.project_id = (config.get("report") or {}).get("project_id", "")
 
     def _load_kinds(self):
         """Load the shared resolver on first use; a bad file turns Errands off only."""
@@ -2867,6 +2916,11 @@ class Night:
                 continue                     # --issue works only the named issue
             resolution = self.kinds.resolve(issue)
             if resolution.ok and not resolution.plan.is_dev:
+                if any(r.get("type") == "blocks" and
+                       ((r.get("issue") or {}).get("state") or {}).get("type") not in DONE_STATES
+                       for r in (issue.get("inverseRelations") or {}).get("nodes", [])):
+                    continue
+                self.errand_candidates.add(ident)
                 candidates.append(resolution.plan)
         if not candidates:
             return None
@@ -2898,15 +2952,30 @@ class Night:
                      + (f" ({outcome.reason})" if outcome.reason else ""))
         return outcome
 
+    def budget_decision(self, end_at):
+        """Check again after selection, since remote reads may be slow."""
+        if self.budget:
+            if self.budget.check():
+                self.end_reason = self.budget.reason
+                self.log("Brake: " + self.end_reason)
+                return "stop"
+            if self.quota.session_exhausted():
+                self.quota_waits += 1
+                self.wait_for_quota(end_at)
+                return "retry"
+        return "go"
+
     def wait_for_quota(self, end_at):
         """Sleep until the session resets; retry every config minutes when unknown."""
         minutes = int((self.quota.retry_seconds if self.quota else 600) / 60)
         while True:
-            if self.quota is not None:
+            if self.quota is not None and not self.budget:
                 self.quota.refresh()
             now = self.clock()
             if now >= end_at:
                 self.log("the Night window ended during the quota wait")
+                return
+            if self.budget and self.budget.check():
                 return
             remaining = self.quota.session_remaining() if self.quota else None
             if remaining is not None and remaining > 0:
@@ -2929,9 +2998,12 @@ class Night:
 
     def report_lines(self):
         date = self.clock().strftime("%Y-%m-%d")
-        if self.quota is not None:
+        if self.budget:
+            self.budget.check()
+        elif self.quota is not None:
             self.quota.refresh()        # usage after the last Attempt, not before it
-        shipped = [o for o in self.outcomes if o.kind in ("green-pr", "shipped")]
+        shipped = [o for o in self.outcomes if o.kind == "shipped"]
+        reviews = [o for o in self.outcomes if o.kind == "green-pr"]
         stopped = [o for o in self.outcomes if o.kind == "stopped"]
         errors = [o for o in self.outcomes if o.kind == "error"]
         settled = {o.ticket for o in self.outcomes
@@ -2944,13 +3016,13 @@ class Night:
         paused = list(paused_by_ticket.values())
         splits = [o for o in self.outcomes if o.kind == "split"]
         dry = [o for o in self.outcomes if o.kind == "dry-run"]
-        used = self.quota.weekly_used() if self.quota else None
+        used = self.budget.last if self.budget else (self.quota.weekly_used() if self.quota else None)
         used_text = f"{used:.1f}%" if used is not None else "unknown"
         why = self.end_reason or "the Night ended"
         seen = {o.ticket for o in self.outcomes} | {e.ticket for e in self.errands}
         skipped = {ident: info for ident, info in self.skipped.items()
                    if ident not in seen}
-        if (not any((shipped, stopped, errors, paused, splits, dry, self.errands))
+        if (not any((shipped, reviews, stopped, errors, paused, splits, dry, self.errands, self.budget))
                 and not skipped):
             line = f"Nightly {date}: {why}. Weekly quota used: {used_text}."
             if self.kinds_error:
@@ -2967,6 +3039,23 @@ class Night:
             f"Night ended: {why}.",
             summary, "",
         ]
+        if self.budget:
+            measured = (f"{self.budget.spent:.2f}" if self.budget.last is not None
+                        else "unknown")
+            lines.append(f"Night usage (shared account): {measured}/{self.budget.cap:g} "
+                         "weekly percentage points.")
+        if self.errand_candidates or self.suppressed:
+            lines.append(f"Errand candidates {len(self.errand_candidates)}, "
+                         f"claimed {sum(e.claimed for e in self.errands)}, "
+                         f"completed {sum(e.status == 'done' for e in self.errands)}, "
+                         f"needs-info {sum(e.status == 'needs-info' for e in self.errands)}, "
+                         f"errors {sum(e.status == 'error' for e in self.errands)}. "
+                         f"Suppression: {self.suppressed or 'none'}.")
+        if reviews:
+            lines.extend(["", f"**Awaiting review ({len(reviews)})**"])
+            for o in reviews:
+                lines.append(f"- {self._link(o.ticket, o.url, o.title)} - [PR]({o.pr_url})")
+            lines.append("")
         if self.kinds_error:
             lines += [f"**Errands are off** - {self.kinds_error}", ""]
         if shipped:
@@ -3058,6 +3147,11 @@ class Night:
             return 0
         self.log(f"Night window {now:%Y-%m-%d %H:%M} -> {end_at:%Y-%m-%d %H:%M}")
 
+        if isinstance(self.quota, Quota):
+            cfg = self.config.get("quota") or {}
+            directory = Path(cfg.get("ledger_dir", "~/Library/Application Support/nightly"))
+            self.budget = NightBudget(self.quota, directory / f"budget-{start_at.date()}.json", cfg)
+            self.engine.night_budget = self.budget
         brake_count = int(night.get("brake_count", 3))
         stopped_in_row = 0
         exit_code = 0
@@ -3072,7 +3166,13 @@ class Night:
                 self.log(f"only {int(minutes_left)} minutes left; no new Attempt starts")
                 self.end_reason = f"the {int(min_start)}-minute rule"
                 break
-            if self.quota is not None:
+            decision = self.budget_decision(end_at)
+            if decision == "stop":
+                exit_code = 1
+                break
+            if decision == "retry":
+                continue
+            if self.quota is not None and not self.budget:
                 self.quota.refresh()
             if self.quota is not None and self.quota.over_weekly_cap():
                 used = self.quota.weekly_used()
@@ -3113,39 +3213,48 @@ class Night:
                 self.log(f"skip {ticket.identifier}: repo {ticket.repo} "
                          "rolled back earlier this Night")
             ranked = [t for t in ranked if t.repo not in self.rolled_back]
-            capped, keep = [], []
+            deferred, keep = [], []
+            if ranked:
+                self.capacity.refresh()
             for candidate in ranked:
-                # The cap protects Sub-tickets (units); a standalone Ticket keeps
-                # working as before. Units wait, they are not Stopped. A dry run
-                # reads the same count, so it shows what a real Night would do.
-                if candidate.parent and self._open_prs(candidate) >= self.pr_cap:
-                    capped.append(candidate)
+                unit = read_tagged(UNIT_TAG, candidate.description)
+                files = unit.get("files", []) if isinstance(unit, dict) else []
+                if not isinstance(files, list) or not all(isinstance(f, str) for f in files):
+                    reason = "invalid planned file list"
                 else:
+                    reason = self.capacity.refusal(candidate, files)
+                if not reason:
                     keep.append(candidate)
-            ranked = keep
-            for candidate in capped:
-                reason = (f"repo {candidate.repo} already has {self.pr_cap} "
-                          "unmerged Nightly PRs; the unit waits at the cap")
+                    continue
+                deferred.append(reason)
                 self.skipped[candidate.identifier] = {
                     "reason": reason, "url": candidate.issue.get("url", ""),
                     "title": candidate.title}
                 self.log(f"skip {candidate.identifier}: {reason}")
+            ranked = feature_order(keep, self.queue.last_issues, self.active_parent)
+            decision = self.budget_decision(end_at)
+            if decision == "stop":
+                exit_code = 1
+                break
+            if decision == "retry":
+                continue
+            if self.budget and (end_at - self.clock()).total_seconds() < min_start * 60:
+                self.end_reason = f"the {int(min_start)}-minute rule"
+                break
             if not ranked:
-                # Dev work comes first; an Errand starts only when no dev Ticket
-                # is left to work this Night (spec: "Errands after the dev queue").
-                if not capped:
-                    plan = self._next_errand()
-                    if plan is not None:
-                        self._run_errand(plan)
-                        continue
-                self.log("no ready Ticket left")
-                if capped:
-                    self.end_reason = (f"the open-PR cap ({self.pr_cap} unmerged "
-                                       "Nightly PRs per repo)")
+                plan = self._next_errand()
+                if plan and (not deferred or self.fallback):
+                    self._run_errand(plan)
+                    continue
+                if plan:
+                    self.suppressed = "fallback disabled"
+                if deferred:
+                    self.end_reason = ("open-PR cap or deferred work: " + deferred[0])
                 else:
                     self.end_reason = ("no ready Ticket left"
                                        if (self.outcomes or skipped)
                                        else "the queue was empty")
+                self.log(self.end_reason)
                 break
             ticket = ranked[0]
             unit = read_tagged(UNIT_TAG, ticket.description)
@@ -3164,10 +3273,11 @@ class Night:
                               quota=self.quota, end_at=end_at,
                               sleep_fn=self.sleep, log_fn=self.log,
                               planlib=self.planlib)
+            attempt.capacity = self.capacity
             outcome = attempt.run(ticket)
             self.outcomes.append(outcome)
-            if outcome.pr_url and outcome.kind != "shipped" and not outcome.rollback:
-                self._note_new_pr(outcome.repo)
+            self.active_parent = (ticket.identifier if outcome.kind == "split"
+                                  else ticket.parent.get("identifier"))
             if outcome.est_lines:
                 self.log(f"unit {outcome.ticket}: est {outcome.est_lines or '?'}, "
                          f"counted {outcome.counted_lines}, {outcome.kind}")
@@ -3183,6 +3293,12 @@ class Night:
             elif outcome.kind == "paused":
                 stopped_in_row = 0
                 self.log(f"{outcome.ticket}: paused (does not count toward the Brake)")
+                if outcome.pause_kind == "deferred":
+                    continue
+                if self.budget and self.budget.reason:
+                    self.end_reason = self.budget.reason
+                    exit_code = 1
+                    break
                 if outcome.pause_kind == "night" or self.dry_run:
                     self.end_reason = ("a dry run Paused" if self.dry_run
                                        else "a Ticket Paused at the end of the Night")
