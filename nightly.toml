@@ -12,6 +12,9 @@ min_start_minutes = 45          # no new Attempt starts with less time than this
 brake_count = 3                 # Stopped Attempts in a row end the Night (exit 1)
 
 [quota]
+nightly_cap_pct = 8             # weekly percentage points per local Night, across restarts
+reserve_pct = 0.1               # stop early for metering latency
+poll_seconds = 5                # also check during every engine process
 # The local Ollama server proxies the authenticated balance request.
 url = "http://localhost:11434/api/balance"
 weekly_cap_pct = 70             # the Night ends (exit 1) once weekly usage passes this
@@ -35,6 +38,7 @@ maintenance_project = "Maintenance & Enablement"   # Tier 1
 initiative = "Making"           # Tiers 2 and 3
 
 [kinds]
+fallback_when_deferred = true   # recheck dev priority after each Errand
 # Shared with Familiar: the Kinds file, the resolver and the Guardrails live in Heim.
 # Errands start only after no dev Ticket is left in the Night.
 # path = "~/Documents/Obsidian/Heim/agents/kinds.yaml"
@@ -63,7 +67,9 @@ plan_disallowed_tools = ["Bash", "Edit", "MultiEdit", "Write", "NotebookEdit"]
 [gates]
 fix_rounds = 2                  # fix rounds when the repo checks fail
 max_changed_lines = 300         # default PR limit; a repo entry may override it
-max_open_prs = 3                # unmerged Nightly PRs per repo; units wait at the cap
+max_open_prs = 10               # regular Nightly PRs per repo, including standalone
+max_total_open_prs = 20         # regular Nightly PRs across the registry
+max_draft_prs = 3               # per repo, overflow stays on a pushed branch
 protected = [".github/", ".env", ".secrets", ".venv/", "venv/", "node_modules/", ".git/"]
 
 [github]

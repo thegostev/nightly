@@ -635,8 +635,14 @@ if args[:2] == ["pr", "view"]:
     sys.exit(1)
 if args[:2] == ["pr", "list"]:
     count = int(os.environ.get("FAKE_GH_OPEN_NIGHTLY", "0"))
-    print(json.dumps([{"headRefName": "nightly/lag-open-%d" % n}
-                      for n in range(count)]))
+    rows = [{"headRefName": "nightly/lag-open-%d" % n, "isDraft": False,
+             "files": [], "changedFiles": 0} for n in range(count)]
+    for line in lines:
+        args0 = json.loads(line)
+        if args0[:2] == ["pr", "create"] and "--head" in args0:
+            rows.append({"headRefName": args0[args0.index("--head") + 1],
+                         "isDraft": "--draft" in args0, "files": [], "changedFiles": 0})
+    print(json.dumps(rows))
     sys.exit(0)
 if args[:2] == ["pr", "checks"]:
     move = os.environ.get("FAKE_GH_MOVE_MAIN")
@@ -797,6 +803,7 @@ time_cap_minutes = {time_cap}
 turn_cap = 150
 
 [gates]
+max_open_prs = 10
 fix_rounds = 2
 max_changed_lines = 300
 
@@ -1032,7 +1039,7 @@ class DryRunTest(NightCase):
                                 dry_run=True)
         self.assertEqual(night.run(), 0)
         self.assertTrue(self.engine_log.exists())
-        self.assertEqual(self.gh_calls(), [])
+        self.assertTrue(all(c[:2] == ["pr", "list"] for c in self.gh_calls()))
         self.assertEqual(self.origin_branches(), ["main"])
         self.assertEqual(self.linear.writes, [])
 
@@ -1464,7 +1471,7 @@ class PauseResumeTest(NightCase):
         self.assertNotEqual(starts[0].split()[2], starts[1].split()[2])  # new work copy
         self.assertTrue(any("resumed from a Pause" in line for line in self.logs))
         report = self.project_updates()[0][1]
-        self.assertIn("**Shipped (2)**", report)
+        self.assertIn("**Awaiting review (2)**", report)
         self.assertNotIn("**Paused (1)**", report)   # it resumed and shipped
         self.assertIn("Quota waits: 1", report)
 
@@ -1656,7 +1663,7 @@ class SplitTest(NightCase):
         self.assertEqual(done, [])
         report = self.project_updates()[0][1]
         self.assertIn("**Split (1)**", report)
-        self.assertIn("**Shipped (2)**", report)
+        self.assertIn("**Awaiting review (2)**", report)
 
     def test_sub_tickets_are_worked_before_other_tickets(self):
         self.write_registry(limit=10)
@@ -1787,7 +1794,7 @@ class PlanTest(NightCase):
                             and line.endswith("green-pr") for line in self.logs))
         report = self.project_updates()[0][1]
         self.assertIn("**Split (1)**", report)
-        self.assertIn("**Shipped (2)**", report)
+        self.assertIn("**Awaiting review (2)**", report)
 
     def test_a_sub_ticket_keeps_the_parent_repo_label(self):
         # A parent routed by its repo: label must not lose it on the way to a unit,
@@ -1874,6 +1881,8 @@ class PlanTest(NightCase):
                             for body in self.comments_on("LAG-1")))
 
     def test_four_units_wait_at_the_three_pr_cap(self):
+        self.config_path.write_text(self.config_path.read_text().replace(
+            "max_open_prs = 10", "max_open_prs = 3"))
         os.environ["FAKE_PLAN_JSON"] = self.plan(
             *[self.unit(f"Slice {n}", [f"f{n}.py"]) for n in range(4)])
         night = self.make_night([ticket("LAG-1", "Big one")],
@@ -1886,13 +1895,13 @@ class PlanTest(NightCase):
         self.assertIn("LAG-103", report)
 
     def test_an_existing_open_pr_count_is_read_from_gh(self):
-        os.environ["FAKE_GH_OPEN_NIGHTLY"] = "3"
+        os.environ["FAKE_GH_OPEN_NIGHTLY"] = "10"
         os.environ["FAKE_PLAN_JSON"] = self.plan(
             self.unit("A", ["a.py"]), self.unit("B", ["b.py"]))
         night = self.make_night([ticket("LAG-1", "Big one")],
                                 AdvancingClock(datetime(2026, 12, 13, 0, 1)))
         self.assertEqual(night.run(), 0)
-        self.assertEqual(self.linear.created, ["LAG-100", "LAG-101"])
+        self.assertEqual(self.linear.created, [])  # standalone also waits before planning
         self.assertEqual(self.engine_starts(), [])
         self.assertTrue(any("waits at the cap" in line for line in self.logs), self.logs)
 
@@ -1905,7 +1914,7 @@ class PlanTest(NightCase):
                                 dry_run=True)
         self.assertEqual(night.run(), 0)
         self.assertEqual(self.linear.writes, [])
-        self.assertEqual(self.gh_calls(), [])
+        self.assertTrue(all(c[:2] == ["pr", "list"] for c in self.gh_calls()))
         self.assertEqual(self.engine_starts(), [])
         self.assertTrue(any("plan has 2 unit(s)" in line for line in self.logs))
         self.assertTrue(any("unit 1: Schema" in line for line in self.logs))
@@ -2015,7 +2024,7 @@ class PlanHardeningTest(PlanTest):
                             for body in self.comments_on("LAG-1")))
 
     def test_E_a_dry_run_waits_at_the_open_pr_cap_like_a_real_night(self):
-        os.environ["FAKE_GH_OPEN_NIGHTLY"] = "3"
+        os.environ["FAKE_GH_OPEN_NIGHTLY"] = "10"
         sub = ticket("LAG-7", "Unit", parent={"id": "LAG-6", "identifier": "LAG-6"})
         self.night(dry_run=True, tickets=[sub]).run()
         self.assertTrue(any("waits at the cap" in line for line in self.logs), self.logs)
@@ -2695,7 +2704,7 @@ class NightReportTest(NightCase):
         self.assertEqual(len(updates), 1)
         self.assertEqual(updates[0][0], "proj-nightly")
         body = updates[0][1]
-        self.assertIn("**Shipped (1)**", body)
+        self.assertIn("**Awaiting review (1)**", body)
         self.assertIn("[LAG-1]", body)
         self.assertIn("pull/1", body)
         self.assertIn("**Stopped (1)**", body)

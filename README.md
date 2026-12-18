@@ -1,6 +1,7 @@
 # Nightly
 
-Nightly takes undelegated Errands after the dev queue clears.
+Nightly runs one eligible Errand whenever no development ticket can start.
+It checks development work again after each Errand.
 The shared `Heim/agents/kinds.yaml` selects job-opening, summarize, research and
 freestyle Blocks. A description can override them under `## Agent brief`.
 The model has read-only web tools. The runtime claims the issue and posts one
@@ -27,12 +28,15 @@ Nightly picks its own Tickets on a schedule.
 ```
 Shortcut (00:01) -> bin/start.sh -> rex new nightly-MMDD --keep-open -> nightly.py
   window:    start/end from nightly.toml; no new Attempt with < 45 min left
-  quota:     /api/balance before every Attempt; weekly usage past the cap ends the Night
+  quota:     8 weekly percentage points per Night, 70% weekly ceiling
+             meter before and during model calls, shared across restarts
   pick:      ask Linear before every Attempt (no local queue)
              team LAG, agent:dev, Backlog/Todo, no ready-for-human,
              not delegated, no open blockers, no open children
              Paused Tickets first (found by the <!-- nightly:paused --> comment),
-             then Tier (Maintenance; open Making; closed Making; other),
+             then active siblings, then features with fewest remaining units,
+             then standalone work. Ties use Tier (Maintenance, open Making,
+             closed Making, other),
              then Linear priority (none last), then oldest
   route:     repo:<name> label first, then Linear project -> Heim/agents/repos.toml
              unroutable Ticket: one comment naming the missing repo: label
@@ -61,9 +65,9 @@ Shortcut (00:01) -> bin/start.sh -> rex new nightly-MMDD --keep-open -> nightly.
              a Sub-ticket is never planned or split again (depth stays 1)
   parent:    closes only when every planned Sub-ticket is Done (a green PR is
              not enough)
-  cap:       at most 3 unmerged Nightly PRs per repo (gates.max_open_prs);
-             units wait at the cap and stay ready for the next Night; a dry run
-             reads the same count
+  cap:       10 regular PRs per repo, 20 total, 3 separate drafts per repo
+             refresh at selection and publication, defer overlapping files
+             retain pushed branches when draft capacity is full
   gates:     commits exist, no uncommitted tracked changes, protected paths,
              PR <= max_changed_lines, each commit <= 200 counted lines,
              a test change unless docs only, repo checks (2 fix rounds)
@@ -75,9 +79,9 @@ Shortcut (00:01) -> bin/start.sh -> rex new nightly-MMDD --keep-open -> nightly.
   rollback:  a failed Smoke test after merge: revert PR at once, redeploy, Smoke
              again, report both results; that repo is skipped for the Night
              a second rollback in the same Night ends the Night (exit 1)
-  stopped:   draft PR, ready-for-human, Todo and a comment with the reason
-  brake:     3 Stopped Attempts in a row (or weekly quota past the cap) end the Night
-  report:    one project update on the Linear project Nightly: Shipped, Stopped,
+  stopped:   draft PR if capacity permits, ready-for-human, Todo and a comment with the reason
+  brake:     3 Stopped Attempts in a row (or a Night or weekly budget stop) end the Night
+  report:    one project update on the Linear project Nightly: Awaiting review, Shipped, Stopped,
              Paused, Split and Skipped with links, Runs, quota waits, weekly usage
   repeat:    next Ticket until the queue is empty, the Night ends, or < 45 min left
 ```
@@ -86,11 +90,22 @@ Shortcut (00:01) -> bin/start.sh -> rex new nightly-MMDD --keep-open -> nightly.
 `--pick-only` prints the ranked queue (Paused Tickets first) with every skip reason.
 `--issue LAG-n` limits selection to one eligible Ticket or Errand.
 
+## Night budget and review capacity
+
+[ADR 0015](docs/adr/0015-night-budget-and-feature-completion.md) records the
+selection order, fallback switch and recovery rules. The balance is shared.
+Nightly reserves 0.1 percentage point for reporting latency and checks every
+five seconds during model calls. In-flight usage can still exceed the target.
+A missing or regressing balance stops new work. Inspect the active date's
+`budget-YYYY-MM-DD.json` in `~/Library/Application Support/nightly/` before
+restarting. Keep that file in place for the whole Night, including dry runs.
+
 ## Files
 
 | File | What |
 |---|---|
 | `nightly.py` | The supervisor, Queue, Registry, Engine, Gates, GitHub, Tracker and Night. Python stdlib only (3.11+) |
+| `nightly_policy.py` | Night budget, review capacity and feature order |
 | `nightly.toml` | Night settings, model and launch line, Gate limits. No repo list |
 | `nightly.env.example` | Copy to `~/.secrets/nightly.env` |
 | `bin/start.sh` | Host + lock check, then one Rex session. The Shortcut calls only this |
@@ -156,7 +171,7 @@ that copy.
 | Stale work copies | `git -C <repo> worktree list`, then `git worktree remove --force <path>` |
 
 Exit codes of the Night (read with `rex wait`): **0** Night done, **1** ended by the
-Brake (3 Stopped in a row, a second rollback, or weekly quota past the cap), **2** setup
+Brake (3 Stopped in a row, a second rollback, or a Night or weekly budget stop), **2** setup
 error (host, lock, secrets, Registry, Rex).
 
 ## Tests
