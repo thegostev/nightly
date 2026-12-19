@@ -58,7 +58,7 @@ DEFAULT_ENV = Path("~/.secrets/nightly.env")
 LINEAR_API = "https://api.linear.app/graphql"
 SHELL = "/bin/zsh" if Path("/bin/zsh").exists() else "/bin/bash"
 DEFAULT_PROTECTED = [".github/", ".env", ".secrets", ".venv/", "venv/", "node_modules/", ".git/"]
-SECRET_KEYS = {"LINEAR_API_KEY", "OLLAMA_API_KEY", "NIGHTLY_ENV"}
+SECRET_KEYS = {"LINEAR_API_KEY", "OLLAMA_API_KEY", "META_API_KEY", "NIGHTLY_ENV"}
 OPEN_STATES = {"backlog", "unstarted"}       # Backlog or Todo only
 DONE_STATES = {"completed", "canceled"}
 CLOSED_PROJECT_STATES = {"completed", "canceled"}
@@ -1102,6 +1102,11 @@ class Engine:
         cfg = cfg or {}
         self.model = cfg.get("model", "deepseek-v4.1-flash:1214-cloud")
         self.launch = cfg.get("launch") or DEFAULT_LAUNCH
+        self.meta_enabled = cfg.get("meta_fallback", False) is True
+        self.meta_max_calls = max(0, min(10, int(cfg.get("meta_max_calls", 6))))
+        self.meta_turn_cap = max(1, min(30, int(cfg.get("meta_turn_cap", 20))))
+        self.meta_calls = 0
+        self.meta_launch = str(Path("~/.local/bin/claude-meta").expanduser())
         self.timeout = int(float(cfg.get("time_cap_minutes", 90)) * 60)
         self.turn_cap = int(cfg.get("turn_cap", 150))
         plan_minutes = float(cfg.get("plan_time_cap_minutes", DEFAULT_PLAN_TIME_CAP_MINUTES))
@@ -1111,9 +1116,10 @@ class Engine:
         self.plan_disallowed = [str(tool).strip() for tool in tools if str(tool).strip()]
 
     def build_argv(self, prompt, system_extra="", settings_path="", plan=False,
-                   read_only=False, turn_cap=None, mcp_config=""):
+                   read_only=False, turn_cap=None, mcp_config="", *, meta=False):
         template = self.launch.replace("{model}", self.model)
-        argv = shlex.split(template)
+        argv = ([self.meta_launch, "--permission-mode", "bypassPermissions", "-p"]
+                if meta else shlex.split(template))
         extra = []
         if settings_path:
             extra += ["--settings", str(settings_path)]
@@ -1122,10 +1128,18 @@ class Engine:
         if read_only:
             extra += ["--strict-mcp-config", "--tools", "", "--disable-slash-commands",
                       "--no-session-persistence", "--setting-sources", ""]
+        elif meta:
+            # Do not import the interactive Meta profile's extra MCP servers or hooks.
+            extra += ["--strict-mcp-config", "--disable-slash-commands",
+                      "--no-session-persistence", "--setting-sources", ""]
+            if not mcp_config:
+                extra += ["--mcp-config", '{"mcpServers":{}}']
         if system_extra:
             extra += ["--append-system-prompt", system_extra]
         cap = turn_cap if turn_cap is not None else (
             self.plan_turn_cap if plan else self.turn_cap)
+        if meta:
+            cap = min(cap, self.meta_turn_cap) if cap > 0 else self.meta_turn_cap
         if cap > 0:
             extra += ["--max-turns", str(cap)]
         if (plan or read_only) and self.plan_disallowed:
@@ -1135,19 +1149,100 @@ class Engine:
         argv[index:index] = extra
         return argv + [prompt]
 
+    def _meta_count(self):
+        budget = getattr(self, "night_budget", None)
+        if not budget:
+            return self.meta_calls
+        path = budget.path.with_suffix(".meta.json")
+        try:
+            count = json.loads(path.read_text())["calls"]
+            if type(count) is not int or count < 0:
+                raise ValueError("invalid Meta ledger")
+            return count
+        except FileNotFoundError:
+            return 0
+        except (OSError, ValueError, KeyError, TypeError):
+            return self.meta_max_calls  # fail closed
+
+    def can_fallback(self):
+        return (self.meta_enabled and self._meta_count() < self.meta_max_calls
+                and os.access(self.meta_launch, os.X_OK))
+
+    def _reserve_meta(self):
+        if not self.can_fallback():
+            return False
+        count = self._meta_count() + 1
+        budget = getattr(self, "night_budget", None)
+        if budget:
+            path = budget.path.with_suffix(".meta.json")
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
+                    json.dump({"calls": count}, f)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(f.name, path)
+            except OSError:
+                return False
+        self.meta_calls = count
+        return True
+
     def run(self, prompt, worktree, system_extra="", settings_path="", timeout=None,
             plan=False, read_only=False, turn_cap=None, mcp_config="",
             keep_secrets=False):
         budget = getattr(self, "night_budget", None)
+        limit = int(timeout or (self.plan_timeout if plan else self.timeout))
+        deadline = time.monotonic() + limit
+        kwargs = dict(plan=plan, read_only=read_only, turn_cap=turn_cap,
+                      mcp_config=mcp_config, keep_secrets=keep_secrets)
         if budget and budget.check():
             return EngineResult("budget", budget.reason)
+        prefer_meta = bool(budget and budget.quota.session_exhausted() and self.can_fallback())
+        if not prefer_meta:
+            result = self._run_provider(prompt, worktree, system_extra, settings_path,
+                                        timeout=max(1, int(deadline - time.monotonic())), **kwargs)
+            # Do not retry arbitrary model failures, failed checks, timeouts, or the Brake.
+            upstream = result.status == "quota-out" or (
+                result.status == "error" and re.search(
+                    r"(?im)(?:API error|HTTP error|status code)[^\n]{0,80}\b(?:408|429|500|502|503|504)\b"
+                    r"|(?:ollama|localhost:11434)[^\n]{0,100}(?:connection refused|unavailable|connection reset)",
+                    result.output))
+            if not upstream:
+                return result
+        else:
+            result = EngineResult("quota-out", "Ollama session exhausted")
+        remaining = int(deadline - time.monotonic())
+        if remaining <= 0 or not self._reserve_meta():
+            return result
+        if budget and budget.check():
+            return EngineResult("budget", budget.reason)
+        log(f"engine failover: Ollama -> Meta ({self.meta_calls}/{self.meta_max_calls} calls)")
+        if not prefer_meta and not (plan or read_only):
+            prompt = ("The previous provider failed. Inspect the existing worktree, git status "
+                      "and commits before continuing. Do not repeat completed actions.\n\n" + prompt)
+        fallback = self._run_provider(prompt, worktree, system_extra, settings_path,
+                                      timeout=remaining, meta=True, **kwargs)
+        if fallback.status == "quota-out":
+            return EngineResult("error", "Meta fallback rate limited; no further provider retry")
+        return fallback
+
+    def _run_provider(self, prompt, worktree, system_extra="", settings_path="", timeout=None,
+                      plan=False, read_only=False, turn_cap=None, mcp_config="",
+                      keep_secrets=False, *, meta=False):
+        # The wrapper checked the budget immediately before selecting this provider.
+        # Polling below still enforces the hard stop throughout its process lifetime.
+        budget = getattr(self, "night_budget", None)
         argv = self.build_argv(prompt, system_extra, settings_path, plan=plan,
                                read_only=read_only, turn_cap=turn_cap,
-                               mcp_config=mcp_config)
+                               mcp_config=mcp_config, meta=meta)
         limit = int(timeout or (self.plan_timeout if plan else self.timeout))
         log("engine: " + " ".join(shlex.quote(a) for a in argv[:-1]) +
             f" <prompt {len(prompt)} chars>")
         env = clean_env(keep_secrets=keep_secrets)
+        env.pop("META_API_KEY", None)
+        if meta:
+            env["META_MODEL"] = "muse-ember-1.1"
+            env["META_SUBAGENT_MODEL"] = "muse-ember-1.1"
         if read_only:
             for key in ("LINEAR_API_KEY", "LINEAR_ACCESS_TOKEN", "NIGHTLY_ENV"):
                 env.pop(key, None)
@@ -2959,7 +3054,8 @@ class Night:
                 self.end_reason = self.budget.reason
                 self.log("Brake: " + self.end_reason)
                 return "stop"
-            if self.quota.session_exhausted():
+            if (self.quota.session_exhausted()
+                    and not getattr(self.engine, "can_fallback", lambda: False)()):
                 self.quota_waits += 1
                 self.wait_for_quota(end_at)
                 return "retry"
@@ -3031,6 +3127,8 @@ class Night:
         runs = 1 + self.quota_waits if (self.outcomes or self.errands) else 0
         summary = (f"Runs: {runs} ({len(self.outcomes)} Attempts). "
                    f"Quota waits: {self.quota_waits}. Weekly quota used: {used_text}.")
+        if getattr(self.engine, "meta_calls", 0):
+            summary += f" Meta fallback launches: {self.engine.meta_calls}."
         if self.errands:
             summary += (f" Errands: {len([e for e in self.errands if e.status == 'done'])}"
                         f"/{len(self.errands)} done.")

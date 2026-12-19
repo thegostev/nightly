@@ -57,6 +57,11 @@ model = "deepseek-v4.1-flash:1214-cloud"
 # The whole launch line is config: `{model}` is filled in. Nightly appends the prompt,
 # the shared Guides and the deny-list settings file.
 launch = "ollama launch claude --model {model} --yes -- --permission-mode bypassPermissions -p"
+# Meta only on upstream failure/session exhaustion; separate persisted call budget.
+# The existing Night/weekly quota brakes still stop both providers.
+meta_fallback = true
+meta_max_calls = 6
+meta_turn_cap = 20
 turn_cap = 150                  # Claude Code --max-turns per Attempt
 time_cap_minutes = 90           # kill one Attempt after this long
 # The plan call (ADR 0013) only reads: fewer turns, less time, no shell or edit tools.
