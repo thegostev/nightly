@@ -789,6 +789,7 @@ initiative = "Making"
 url = "http://localhost:11434/api/balance"
 weekly_cap_pct = 70
 retry_minutes = 10
+balance_poll_seconds = 0
 
 [splitting]
 max_subtickets = {max_subs}

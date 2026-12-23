@@ -94,9 +94,13 @@ Shortcut (00:01) -> bin/start.sh -> rex new nightly-MMDD --keep-open -> nightly.
 
 [ADR 0015](docs/adr/0015-night-budget-and-feature-completion.md) records the
 selection order, fallback switch and recovery rules. The balance is shared.
-Nightly reserves 0.1 percentage point for reporting latency and checks every
-five seconds during model calls. In-flight usage can still exceed the target.
-A missing or regressing balance stops new work. Inspect the active date's
+Nightly reserves 0.1 percentage point for reporting latency and checks the
+ledger every five seconds during model calls. It reads `/api/balance` at most
+once every `balance_poll_seconds` (60) because the endpoint rate-limits a burst
+with HTTP 429; a transient miss after the first reading is retried after
+`balance_retry_seconds` (15) for up to `balance_grace_seconds` (60). In-flight
+usage can still exceed the target. A missing or regressing balance stops new
+work. Inspect the active date's
 `budget-YYYY-MM-DD.json` in `~/Library/Application Support/nightly/` before
 restarting. Keep that file in place for the whole Night, including dry runs.
 

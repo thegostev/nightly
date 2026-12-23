@@ -28,7 +28,8 @@ class BudgetTests(unittest.TestCase):
 
     def budget(self, *samples):
         return NightBudget(nightly.Quota(fetch=Mock(side_effect=samples)),
-                           self.path, {"poll_seconds": 0.05})
+                           self.path, {"poll_seconds": 0.05,
+                                       "balance_poll_seconds": 0})
 
     def test_restart_counts_delta_not_weekly_total(self):
         b = self.budget(meter(26), meter(30))
@@ -49,6 +50,32 @@ class BudgetTests(unittest.TestCase):
         self.assertIn("weekly", self.budget(meter(70)).check())
         with self.assertRaises(ValueError):
             NightBudget(None, self.path, {"nightly_cap_pct": 9})
+
+    def test_balance_polls_on_interval_and_recovers_from_a_miss(self):
+        fetch = Mock(side_effect=[meter(30), None, meter(31)])
+        b = NightBudget(nightly.Quota(fetch=fetch), self.path,
+                        {"poll_seconds": 0.05, "balance_poll_seconds": 60,
+                         "balance_retry_seconds": 15, "balance_grace_seconds": 60})
+        with patch("nightly_policy.time.monotonic", side_effect=[0, 5, 60, 76]):
+            self.assertFalse(b.check())
+            self.assertFalse(b.check())
+            self.assertFalse(b.check())
+            self.assertFalse(b.check())
+        self.assertEqual(fetch.call_count, 3)
+        self.assertAlmostEqual(b.spent, 1.0)
+
+    def test_unreadable_balance_after_baseline_stops_after_grace(self):
+        fetch = Mock(side_effect=[meter(30), None, None, None, None])
+        b = NightBudget(nightly.Quota(fetch=fetch), self.path,
+                        {"poll_seconds": 0.05, "balance_poll_seconds": 60,
+                         "balance_retry_seconds": 15, "balance_grace_seconds": 45})
+        with patch("nightly_policy.time.monotonic", side_effect=[0, 60, 75, 90, 105]):
+            self.assertFalse(b.check())
+            self.assertFalse(b.check())
+            self.assertFalse(b.check())
+            self.assertFalse(b.check())
+            self.assertIn("cannot verify", b.check())
+        self.assertEqual(fetch.call_count, 5)
 
     def test_active_process_stops_and_cannot_restart(self):
         engine = nightly.Engine({})

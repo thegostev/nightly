@@ -3,6 +3,7 @@ import json
 import math
 import os
 import tempfile
+import time
 from pathlib import Path
 
 
@@ -21,11 +22,20 @@ class NightBudget:
         self.cap = percent(cfg.get("nightly_cap_pct", 8))
         self.reserve = percent(cfg.get("reserve_pct", 0.1))
         self.poll = float(cfg.get("poll_seconds", 5))
-        if not (0 <= self.reserve < self.cap <= 8 and 0 < self.poll <= 15):
+        # The balance endpoint rate-limits a burst (HTTP 429). Read it at most
+        # this often; local checks and the process poll still run every poll.
+        self.balance_poll = float(cfg.get("balance_poll_seconds", 60))
+        self.balance_retry = float(cfg.get("balance_retry_seconds", 15))
+        self.balance_grace = float(cfg.get("balance_grace_seconds", 60))
+        if not (0 <= self.reserve < self.cap <= 8 and 0 < self.poll <= 15
+                and 0 <= self.balance_poll <= 300 and 0 <= self.balance_retry <= 60
+                and 0 <= self.balance_grace <= 300):
             raise ValueError("invalid Night budget, reserve or polling interval")
         self.spent = 0
         self.reason = ""
         self.last = None
+        self._fetched_at = None
+        self._missed_since = None
 
     def _record(self, used, reset):
         if self.last is None:
@@ -54,17 +64,44 @@ class NightBudget:
     def check(self):
         if self.reason:
             return self.reason
-        try:
-            data = self.quota.refresh()
-            weekly = data["included"]["weekly"]
-            used = round(100 - percent(weekly["remaining_percent"]), 6)
-            self._record(used, weekly.get("resets_at"))
-            if used >= percent(self.quota.weekly_cap_pct):
-                self.reason = "weekly Ollama cap reached"
-            elif self.spent >= self.cap - self.reserve:
-                self.reason = f"Night budget exhausted ({self.cap:g} points including reserve)"
-        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
-            self.reason = "cannot verify weekly balance or Night ledger"
+        now = time.monotonic()
+        due = (self._fetched_at is None or self.balance_poll <= 0
+               or now - self._fetched_at >= self.balance_poll)
+        if due:
+            self._fetched_at = now
+            try:
+                data = self.quota.refresh()
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                data = None
+            if data is None:
+                # Before the first reading there is no baseline: stop at once.
+                # After one, tolerate a short unreadable window because the
+                # balance endpoint returns HTTP 429 under a burst.
+                if self.last is None:
+                    self.reason = "cannot verify weekly balance or Night ledger"
+                    return self.reason
+                if self._missed_since is None:
+                    self._missed_since = now
+                if now - self._missed_since >= self.balance_grace:
+                    self.reason = "cannot verify weekly balance or Night ledger"
+                    return self.reason
+                self._fetched_at = now - self.balance_poll + self.balance_retry
+            else:
+                try:
+                    weekly = data["included"]["weekly"]
+                    used = round(100 - percent(weekly["remaining_percent"]), 6)
+                    self._record(used, weekly.get("resets_at"))
+                except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                    self.reason = "cannot verify weekly balance or Night ledger"
+                    return self.reason
+                if not self.reason:
+                    self._missed_since = None
+        if self.reason:
+            return self.reason
+        if self.last is not None and self.last >= percent(self.quota.weekly_cap_pct):
+            self.reason = "weekly Ollama cap reached"
+        elif self.spent >= self.cap - self.reserve:
+            self.reason = f"Night budget exhausted ({self.cap:g} points including reserve)"
         return self.reason
 
 
