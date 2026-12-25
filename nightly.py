@@ -10,7 +10,7 @@ Flow:
   -> makes a fresh Work copy from origin/main on a new branch (or the Paused branch)
   -> plans first: one read-only JSON call, validated by Heim/agents/planlib.py
      one unit runs as before; several units become Sub-tickets with blocking edges
-  -> runs Claude Code headless on Ollama with shared Guides and a deny list
+  -> runs direct Ollama chat with shared Guides and a deny list
   -> quota out or the end of the Night Pauses: branch pushed, Pause comment, no PR
   -> a unit still too big is split into at most 5 Sub-tickets (post-hoc fallback)
   -> Gates: commits, per-commit size, protected paths, PR size, a test change
@@ -35,7 +35,6 @@ import importlib.util
 import json
 import os
 import re
-import shlex
 import shutil
 import signal
 import subprocess
@@ -66,7 +65,6 @@ REPO_LABEL = "repo:"
 # The dev Kind label (ADR 0001, LAG-1292). Matched exactly, never by substring.
 READY_LABEL = "agent:dev"
 OFF_LIMITS = {"nightly", "familiar"}     # an agent never works on itself
-DEFAULT_LAUNCH = "ollama launch claude --model {model} --yes -- --permission-mode bypassPermissions -p"
 SOFT_COMMIT_LINES = 100                  # listed in the PR body
 HARD_COMMIT_LINES = 200                  # Stops the Attempt
 DEFAULT_MAX_LINES = 300                  # PR limit
@@ -82,7 +80,6 @@ UNIT_TAG = "nightly:unit"              # machine line in a Sub-ticket descriptio
 PLAN_UNITS_TAG = "nightly:plan-units"  # machine line in the parent's plan comment (ADR 0014)
 DEFAULT_PLAN_TURN_CAP = 30           # the plan call reads; it needs far fewer turns than work
 DEFAULT_PLAN_TIME_CAP_MINUTES = 10
-DEFAULT_PLAN_DISALLOWED = ["Bash", "Edit", "MultiEdit", "Write", "NotebookEdit"]
 DEFAULT_BALANCE_URL = "http://localhost:11434/api/balance"
 DEFAULT_SMOKE_RETRIES = 2                # retries after the first Smoke test try
 DEFAULT_SMOKE_WAIT = 10                  # seconds between Smoke test tries
@@ -394,7 +391,7 @@ def tool_server_argv(plan, config=None, *, web_only=False):
 
 
 def mcp_config_for(plan, config=None):
-    """The `--mcp-config` Claude Code loads for an Errand (no secrets in the file)."""
+    """The `--mcp-config` the worker loads for an Errand (no secrets in the file)."""
     return {"mcpServers": {"heim-tools": {
         "command": sys.executable,
         "args": tool_server_argv(plan, config, web_only=True)[1:]}}}
@@ -490,12 +487,6 @@ def guides_dir_for(config):
     paths = config.get("paths") or {}
     default = HERE.parents[1] / "guides" if len(HERE.parents) > 1 else HERE / "guides"
     return Path(paths.get("guides") or default).expanduser()
-
-
-def claude_settings_path_for(config):
-    paths = config.get("paths") or {}
-    return Path(os.environ.get("NIGHTLY_CLAUDE_SETTINGS") or paths.get(
-        "claude_settings", "~/Library/Application Support/nightly/claude-settings.json")).expanduser()
 
 
 # ---------- Registry ----------
@@ -1087,7 +1078,7 @@ def make_resume_work_copy(ticket, branch, work_root, clock=datetime.now):
     return WorkCopy(src=src, path=dest, branch=branch, base=f"origin/{branch}")
 
 
-# ---------- Engine: Claude Code headless on Ollama ----------
+# ---------- Engine: direct Ollama chat ----------
 
 @dataclass
 class EngineResult:
@@ -1101,156 +1092,49 @@ class Engine:
     def __init__(self, cfg=None):
         cfg = cfg or {}
         self.model = cfg.get("model", "deepseek-v4.1-flash:1214-cloud")
-        self.launch = cfg.get("launch") or DEFAULT_LAUNCH
-        self.meta_enabled = cfg.get("meta_fallback", False) is True
-        self.meta_max_calls = max(0, min(10, int(cfg.get("meta_max_calls", 6))))
-        self.meta_turn_cap = max(1, min(30, int(cfg.get("meta_turn_cap", 20))))
-        self.meta_calls = 0
-        self.meta_launch = str(Path("~/.local/bin/claude-meta").expanduser())
+        if "launch" in cfg or cfg.get("meta_fallback"):
+            raise ValueError("Nightly requires direct Ollama. Remove launch and meta_fallback.")
         self.timeout = int(float(cfg.get("time_cap_minutes", 90)) * 60)
         self.turn_cap = int(cfg.get("turn_cap", 150))
         plan_minutes = float(cfg.get("plan_time_cap_minutes", DEFAULT_PLAN_TIME_CAP_MINUTES))
         self.plan_timeout = min(self.timeout, int(plan_minutes * 60))
         self.plan_turn_cap = int(cfg.get("plan_turn_cap", DEFAULT_PLAN_TURN_CAP))
-        tools = cfg.get("plan_disallowed_tools", DEFAULT_PLAN_DISALLOWED)
-        self.plan_disallowed = [str(tool).strip() for tool in tools if str(tool).strip()]
 
-    def build_argv(self, prompt, system_extra="", settings_path="", plan=False,
-                   read_only=False, turn_cap=None, mcp_config="", *, meta=False):
-        template = self.launch.replace("{model}", self.model)
-        argv = ([self.meta_launch, "--permission-mode", "bypassPermissions", "-p"]
-                if meta else shlex.split(template))
-        extra = []
-        if settings_path:
-            extra += ["--settings", str(settings_path)]
-        if mcp_config:
-            extra += ["--mcp-config", str(mcp_config)]
-        if read_only:
-            extra += ["--strict-mcp-config", "--tools", "", "--disable-slash-commands",
-                      "--no-session-persistence", "--setting-sources", ""]
-        elif meta:
-            # Do not import the interactive Meta profile's extra MCP servers or hooks.
-            extra += ["--strict-mcp-config", "--disable-slash-commands",
-                      "--no-session-persistence", "--setting-sources", ""]
-            if not mcp_config:
-                extra += ["--mcp-config", '{"mcpServers":{}}']
-        if system_extra:
-            extra += ["--append-system-prompt", system_extra]
-        cap = turn_cap if turn_cap is not None else (
-            self.plan_turn_cap if plan else self.turn_cap)
-        if meta:
-            cap = min(cap, self.meta_turn_cap) if cap > 0 else self.meta_turn_cap
-        if cap > 0:
-            extra += ["--max-turns", str(cap)]
-        if (plan or read_only) and self.plan_disallowed:
-            # A read-only call cannot change files: no shell, no editing tools.
-            extra += ["--disallowedTools", ",".join(self.plan_disallowed)]
-        index = argv.index("-p") if "-p" in argv else len(argv)
-        argv[index:index] = extra
-        return argv + [prompt]
+    def build_argv(self):
+        return [sys.executable, "-I", str(HERE / "ollama_worker.py")]
 
-    def _meta_count(self):
+    def worker_env(self, web):
+        keys = ["HOME", "PATH", "LANG", "TMPDIR"]
+        if web:
+            keys.append("OLLAMA_API_KEY")
+        return {key: os.environ[key] for key in keys if key in os.environ}
+
+    def run(self, prompt, worktree, system_extra="", protected=(), timeout=None,
+            plan=False, read_only=False, turn_cap=None, mcp_config=None, client=None):
         budget = getattr(self, "night_budget", None)
-        if not budget:
-            return self.meta_calls
-        path = budget.path.with_suffix(".meta.json")
-        try:
-            count = json.loads(path.read_text())["calls"]
-            if type(count) is not int or count < 0:
-                raise ValueError("invalid Meta ledger")
-            return count
-        except FileNotFoundError:
-            return 0
-        except (OSError, ValueError, KeyError, TypeError):
-            return self.meta_max_calls  # fail closed
-
-    def can_fallback(self):
-        return (self.meta_enabled and self._meta_count() < self.meta_max_calls
-                and os.access(self.meta_launch, os.X_OK))
-
-    def _reserve_meta(self):
-        if not self.can_fallback():
-            return False
-        count = self._meta_count() + 1
-        budget = getattr(self, "night_budget", None)
-        if budget:
-            path = budget.path.with_suffix(".meta.json")
-            try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
-                    json.dump({"calls": count}, f)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(f.name, path)
-            except OSError:
-                return False
-        self.meta_calls = count
-        return True
-
-    def run(self, prompt, worktree, system_extra="", settings_path="", timeout=None,
-            plan=False, read_only=False, turn_cap=None, mcp_config="",
-            keep_secrets=False):
-        budget = getattr(self, "night_budget", None)
-        limit = int(timeout or (self.plan_timeout if plan else self.timeout))
-        deadline = time.monotonic() + limit
-        kwargs = dict(plan=plan, read_only=read_only, turn_cap=turn_cap,
-                      mcp_config=mcp_config, keep_secrets=keep_secrets)
         if budget and budget.check():
             return EngineResult("budget", budget.reason)
-        prefer_meta = bool(budget and budget.quota.session_exhausted() and self.can_fallback())
-        if not prefer_meta:
-            result = self._run_provider(prompt, worktree, system_extra, settings_path,
-                                        timeout=max(1, int(deadline - time.monotonic())), **kwargs)
-            # Do not retry arbitrary model failures, failed checks, timeouts, or the Brake.
-            upstream = result.status == "quota-out" or (
-                result.status == "error" and re.search(
-                    r"(?im)(?:API error|HTTP error|status code)[^\n]{0,80}\b(?:408|429|500|502|503|504)\b"
-                    r"|(?:ollama|localhost:11434)[^\n]{0,100}(?:connection refused|unavailable|connection reset)",
-                    result.output))
-            if not upstream:
-                return result
-        else:
-            result = EngineResult("quota-out", "Ollama session exhausted")
-        remaining = int(deadline - time.monotonic())
-        if remaining <= 0 or not self._reserve_meta():
-            return result
-        if budget and budget.check():
-            return EngineResult("budget", budget.reason)
-        log(f"engine failover: Ollama -> Meta ({self.meta_calls}/{self.meta_max_calls} calls)")
-        if not prefer_meta and not (plan or read_only):
-            prompt = ("The previous provider failed. Inspect the existing worktree, git status "
-                      "and commits before continuing. Do not repeat completed actions.\n\n" + prompt)
-        fallback = self._run_provider(prompt, worktree, system_extra, settings_path,
-                                      timeout=remaining, meta=True, **kwargs)
-        if fallback.status == "quota-out":
-            return EngineResult("error", "Meta fallback rate limited; no further provider retry")
-        return fallback
-
-    def _run_provider(self, prompt, worktree, system_extra="", settings_path="", timeout=None,
-                      plan=False, read_only=False, turn_cap=None, mcp_config="",
-                      keep_secrets=False, *, meta=False):
-        # The wrapper checked the budget immediately before selecting this provider.
-        # Polling below still enforces the hard stop throughout its process lifetime.
-        budget = getattr(self, "night_budget", None)
-        argv = self.build_argv(prompt, system_extra, settings_path, plan=plan,
-                               read_only=read_only, turn_cap=turn_cap,
-                               mcp_config=mcp_config, meta=meta)
+        if budget and budget.quota.session_exhausted():
+            return EngineResult("quota-out", "Ollama session exhausted")
         limit = int(timeout or (self.plan_timeout if plan else self.timeout))
-        log("engine: " + " ".join(shlex.quote(a) for a in argv[:-1]) +
-            f" <prompt {len(prompt)} chars>")
-        env = clean_env(keep_secrets=keep_secrets)
-        env.pop("META_API_KEY", None)
-        if meta:
-            env["META_MODEL"] = "muse-ember-1.1"
-            env["META_SUBAGENT_MODEL"] = "muse-ember-1.1"
-        if read_only:
-            for key in ("LINEAR_API_KEY", "LINEAR_ACCESS_TOKEN", "NIGHTLY_ENV"):
-                env.pop(key, None)
+        mode = "errand" if read_only else "plan" if plan else "dev"
+        cap = turn_cap if turn_cap is not None else (self.plan_turn_cap if plan else self.turn_cap)
+        if mode == "dev":
+            system_extra += ("\nUse the file tools and commit all edits. Nightly runs the "
+                             "repository checks after you finish. Do not claim unrun tests.")
+        job = dict(mode=mode, model=self.model, prompt=prompt, system=system_extra,
+                   turns=max(1, cap), protected=list(DEFAULT_PROTECTED) + list(protected),
+                   mcp=mcp_config, client=str(client or ""))
+        log(f"engine: Ollama /api/chat model={self.model} mode={mode} turns={cap}")
         try:
-            proc = subprocess.Popen(argv, cwd=worktree, stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    text=True, start_new_session=True,
-                                    env=env)
+            # A seekable input avoids leaking the prompt in argv or resending on budget polls.
+            with tempfile.TemporaryFile(mode="w+") as request:
+                json.dump(job, request)
+                request.seek(0)
+                proc = subprocess.Popen(self.build_argv(), cwd=worktree, stdin=request,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                        text=True, start_new_session=True,
+                                        env=self.worker_env(read_only and mcp_config))
         except OSError as e:
             return EngineResult("error", f"engine command could not start: {e}")
         deadline = time.monotonic() + limit
@@ -1282,30 +1166,6 @@ class Engine:
 
 
 # ---------- Guides and the deny list (ADR 0009) ----------
-
-def protected_globs(patterns):
-    globs = []
-    for pattern in patterns:
-        p = str(pattern).strip().removeprefix("./").rstrip("/")
-        if not p:
-            continue
-        globs.append(p)
-        globs.append(p + "/**")
-    return list(dict.fromkeys(globs))
-
-
-def write_claude_settings(path, protected):
-    """Claude Code settings that deny what the model must never do. Deny wins over bypass."""
-    deny = ["Bash(git push:*)", "Bash(gh:*)", "Bash(curl:*)", "Bash(wget:*)",
-            "WebFetch", "WebSearch"]
-    for glob in protected_globs(protected):
-        deny += [f"Edit({glob})", f"Write({glob})", f"NotebookEdit({glob})"]
-    target = Path(path).expanduser()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps({"permissions": {"deny": list(dict.fromkeys(deny))}},
-                                 indent=2) + "\n")
-    return target
-
 
 def detect_stack(worktree):
     for marker, stack in STACK_MARKERS:
@@ -1993,7 +1853,7 @@ class Attempt:
     """One Ticket end to end. Pauses on quota or the Night end; splits big Tickets."""
 
     def __init__(self, config, engine, gates, github, work_root, tracker=None,
-                 guides_dir=None, guardrails_dir=None, settings_path=None,
+                 guides_dir=None, guardrails_dir=None,
                  dry_run=False, clock=datetime.now,
                  quota=None, end_at=None, sleep_fn=None, log_fn=None, planlib=None):
         self.config = config
@@ -2015,7 +1875,6 @@ class Attempt:
         self.guides_dir = guides_dir or guides_dir_for(config)
         self.guardrails_dir = (Path(guardrails_dir).expanduser() if guardrails_dir
                                else default_guardrails_dir(config))
-        self.settings_path = settings_path or claude_settings_path_for(config)
         self.planlib = planlib or load_planlib(config)
 
     def outcome(self, ticket, kind, reason="", pr_url="", branch="",
@@ -2041,7 +1900,7 @@ class Attempt:
                 night_limited = True
                 limit = max(1, int(seconds_left))
         result = self.engine.run(prompt, str(wc.path), system_extra,
-                                 str(self.settings_path), timeout=limit, plan=plan)
+                                 self.protected, timeout=limit, plan=plan)
         if result.status == "timed-out" and night_limited:
             result.status = "night-end"
         return result
@@ -2594,7 +2453,7 @@ class Attempt:
         log(f"work copy: {wc.path} (branch {wc.branch}"
             + (", resumed from the Handoff)" if resumed else ")"))
         protected = ticket.entry.get("protected") or DEFAULT_PROTECTED
-        write_claude_settings(self.settings_path, protected)
+        self.protected = protected
         rules = repo_rules(str(wc.path))
         system_extra = shared_system_prompt(self.guides_dir, str(wc.path),
                                             self.guardrails_dir)
@@ -2844,14 +2703,11 @@ class Errand:
                 prompt = build_errand_prompt(plan, guardrails, kind)
                 scratch = Path(tempfile.mkdtemp(
                     prefix=f"errand-{slug(plan.identifier)}-", dir=str(root)))
-                config_path = scratch / "mcp.json"
-                config_path.write_text(json.dumps(
-                    mcp_config_for(plan, self.config), indent=2) + "\n")
                 try:
                     result = self.engine.run(
                         prompt, scratch, read_only=True, timeout=timeout,
-                        turn_cap=turns, mcp_config=str(config_path),
-                        keep_secrets=True)
+                        turn_cap=turns, mcp_config=mcp_config_for(plan, self.config),
+                        client=mcp_client_path(self.config))
                 finally:
                     shutil.rmtree(scratch, ignore_errors=True)
                 if result.status == "budget":
@@ -2966,7 +2822,6 @@ class Night:
                                else default_guardrails_dir(config))
         self.tool_client = tool_client          # a fake in tests; None means the MCP server
         self.guides_dir = guides_dir_for(config)
-        self.settings_path = claude_settings_path_for(config)
         self.planlib = load_planlib(config)
         self.capacity = Capacity(queue.registry, github, config.get("gates") or {})
         self.active_parent = None
@@ -3054,8 +2909,7 @@ class Night:
                 self.end_reason = self.budget.reason
                 self.log("Brake: " + self.end_reason)
                 return "stop"
-            if (self.quota.session_exhausted()
-                    and not getattr(self.engine, "can_fallback", lambda: False)()):
+            if self.quota.session_exhausted():
                 self.quota_waits += 1
                 self.wait_for_quota(end_at)
                 return "retry"
@@ -3127,8 +2981,6 @@ class Night:
         runs = 1 + self.quota_waits if (self.outcomes or self.errands) else 0
         summary = (f"Runs: {runs} ({len(self.outcomes)} Attempts). "
                    f"Quota waits: {self.quota_waits}. Weekly quota used: {used_text}.")
-        if getattr(self.engine, "meta_calls", 0):
-            summary += f" Meta fallback launches: {self.engine.meta_calls}."
         if self.errands:
             summary += (f" Errands: {len([e for e in self.errands if e.status == 'done'])}"
                         f"/{len(self.errands)} done.")
@@ -3366,7 +3218,6 @@ class Night:
                               self.work_root, tracker=self.tracker,
                               guides_dir=self.guides_dir,
                               guardrails_dir=self.guardrails_dir,
-                              settings_path=self.settings_path,
                               dry_run=self.dry_run, clock=self.clock,
                               quota=self.quota, end_at=end_at,
                               sleep_fn=self.sleep, log_fn=self.log,

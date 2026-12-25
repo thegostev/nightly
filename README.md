@@ -13,7 +13,7 @@ result through Heim MCP. It returns the issue to Todo with `agent:done` or
 
 Nightly is Alex's overnight developer. Every night at 00:01 an Apple Shortcut starts
 it in one Rex session. It asks Linear for the best ready Ticket, works it in a fresh
-work copy with Claude Code headless on Ollama, runs the repo's Gates, opens a PR, and
+work copy with the direct Ollama worker, runs the repo's Gates, opens a PR, and
 then - when the Registry allows it - rebases, waits for CI, squash-merges, deploys,
 runs the prod Smoke test and moves the Ticket to Done. Then it takes the next Ticket.
 A repo without a Smoke test stops at a green PR.
@@ -42,8 +42,7 @@ Shortcut (00:01) -> bin/start.sh -> rex new nightly-MMDD --keep-open -> nightly.
              unroutable Ticket: one comment naming the missing repo: label
   work:      fresh worktree from origin/main on nightly/<id>-<slug>
              Paused Ticket: a fresh worktree from its pushed branch + Handoff
-  plan:      one read-only engine call before any code (--max-turns 30, 10 min,
-             --disallowedTools Bash,Edit,MultiEdit,Write,NotebookEdit), JSON units
+  plan:      one read-only call before coding (30 rounds, 10 minutes), JSON units
              with title, delivers, files, est_lines, depends_on (from 1), test_target
              Heim/agents/planlib.py validates it (shared with Familiar):
              at most 5 units, no cycle, each <= unit_margin_pct (60%) of the PR
@@ -55,8 +54,7 @@ Shortcut (00:01) -> bin/start.sh -> rex new nightly-MMDD --keep-open -> nightly.
              missing units and edges (ADR 0014)
              independent units run the same Night from origin/main, dependent
              units wait for the blocker to merge
-  engine:    ollama launch claude ... --settings <deny list> --max-turns 150
-             --append-system-prompt <shared rules + Stack guide> -p <prompt>
+  engine:    direct Ollama /api/chat with shared rules and Stack guide (150 rounds)
   pause:     quota out or 06:00 mid-Attempt -> push the branch, post the Pause marker,
              wait for the balance reset (or retry every 10 min), resume it first
   split:     PR-size Gate refuses or the model says NIGHTLY_SPLIT:
@@ -110,7 +108,7 @@ restarting. Keep that file in place for the whole Night, including dry runs.
 |---|---|
 | `nightly.py` | The supervisor, Queue, Registry, Engine, Gates, GitHub, Tracker and Night. Python stdlib only (3.11+) |
 | `nightly_policy.py` | Night budget, review capacity and feature order |
-| `nightly.toml` | Night settings, model and launch line, Gate limits. No repo list |
+| `nightly.toml` | Night settings, Ollama model and turn caps, Gate limits. No repo list |
 | `nightly.env.example` | Copy to `~/.secrets/nightly.env` |
 | `bin/start.sh` | Host + lock check, then one Rex session. The Shortcut calls only this |
 | `tests/` | A whole Night in-process: fake Linear, fake engine, bare git origin, fake gh, fake quota, fake clock |
@@ -198,7 +196,7 @@ Nightly's own git commands need a git identity; the Mac mini has one.
 `tests/fixtures/balance-legacy.json` is a real `/api/balance` response. Pause detection
 also reads that endpoint after an engine error, so it does not rely on the error text
 alone. `tests/fixtures/quota_out.txt` records the documented 429 shape; the trial Night
-still has to capture the real quota-out text from Claude Code.
+still has to capture the real quota-out text from the direct worker.
 
 ## Not in Nightly yet
 
@@ -209,27 +207,18 @@ still has to capture the real quota-out text from Claude Code.
 - A Stopped Ticket is not retried that Night: it gets `ready-for-human`, moves to Todo
   and is skipped by the next Queue query.
 
-### Meta inference fallback
+### Ollama-only inference
 
-Ollama remains primary. If its session quota is exhausted (with a verified
-remaining Night/weekly allowance), or the engine returns a recognized upstream
-rate-limit/availability error, Nightly can invoke the existing Mac launcher
-`~/.local/bin/claude-meta` with `muse-ember-1.1`. The launcher loads its key
-from macOS Keychain; no new API secret goes in the configuration or logs.
-The same Work copy, system rules, settings, and read-only/MCP restrictions are
-used; after an interrupted dev call, the fallback is told to inspect commits
-and current files before continuing. Meta has at most 20 turns per launch and
-shares the original engine call's wall-clock deadline.
+Run the Ollama daemon on 127.0.0.1 port 11434. The configured DeepSeek cloud
+model uses the daemon's Ollama account. The worker sends chat requests directly
+to that address and follows no redirects. Legacy launch commands and enabled
+Meta fallback cause a setup error. Quota exhaustion pauses work. Connection
+failures return an error without switching providers.
 
-`engine.meta_fallback` can disable it. `engine.meta_max_calls` defaults to 6
-launches per Night (counted persistently beside the Night budget ledger);
-`engine.meta_turn_cap` defaults to 20. These are execution limits, not a
-currency estimate. An exhausted Meta budget returns to the ordinary quota
-wait/error path. Meta failures do not recurse. The 8-point Night budget, 70%
-weekly cap, and inability to verify the Ollama ledger still stop the entire
-Night, as do the existing PR limits and Gates. An unavailable balance endpoint
-is therefore not bypassed by failover. Shared web tools still require Ollama.
+The isolated Python worker can list and read files for plans. Development adds
+write, replace and commit tools. The supervisor runs the registered checks and
+passes failures back for repairs. Errands have only the web tools permitted by
+Heim. Keep repository hooks, setup, checks and deployment commands trusted.
+They run project code outside the model's tool restrictions.
 
-Before deployment, verify the existing `claude-meta` launcher and Keychain
-access from the actual unattended scheduler context. Run one read-only
-supervised fallback and verify its ledger and log before a production Night.
+See the [December incident review](docs/post-mortems/2026-12-25-ollama-only.md).
