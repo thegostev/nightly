@@ -37,20 +37,27 @@ explain another service's billing.
 
 ## Correction and verification
 
-The supervisor now runs a fixed Python worker. It posts directly to
-`127.0.0.1:11434/api/chat`, ignores provider environment overrides and
-rejects redirects. It cannot run a configured assistant command or fall
-back to another provider. Plans have read-only file tools. Development
-adds edits and commits. Errands retain gated Ollama web tools. The supervisor
-still runs repository checks and handles Linear and GitHub.
+The initial fix in `bad0f88` replaced the client with direct HTTP calls.
+The revised operating policy restores the Claude Code client inside Rex,
+with Ollama primary and Meta as the sole fallback. The primary command starts
+with `ollama launch claude --model deepseek-v4.1-flash:1214-cloud`. Nightly
+appends unattended flags, the tool policy and the ticket prompt.
 
-Regression coverage includes redirect rejection, unavailable service, quota
-exhaustion, credentials, protected files, tool permissions and commits. Live
-Ollama checks used synthetic prompts for a file read, a scratch commit and
-web-tool discovery. No production ticket was needed.
+Both paths use fresh temporary profiles, disable session persistence and
+ignore interactive settings. Strict MCP configuration limits errands to the
+Heim web server. The launcher filters inherited provider credentials and
+removes its temporary profile on exit. Existing transcripts remain untouched.
 
-On the next scheduled run, check the Night log for `engine: Ollama /api/chat`
-and the expected mode. Investigate any other engine line or new assistant
-transcript for a fresh work copy. Existing history can still be imported.
-Keep repository hooks and checks under review because those execute project
-code independently of the worker.
+Session exhaustion or a recognized upstream failure can trigger Meta
+(`muse-ember-1.1`), limited to six launches per Night and 20 turns per
+launch. Neither provider may bypass the overall Night or weekly budget.
+The Meta allowance persists across restarts.
+
+Live Rex checks returned the exact synthetic answer from both providers.
+The primary call reached the local Ollama daemon. Simulated session
+exhaustion triggered one live Meta request. No matching transcript or
+Codex thread was found for the scratch directories after the checks.
+
+For the next scheduled run, check the Night log for the primary command
+and any explicit `engine failover` lines. Investigate any new transcript
+for a fresh work copy separately from imports of older history.

@@ -409,8 +409,8 @@ class FakeQuota:
 
 ENGINE = """#!/usr/bin/env python3
 import json, os, re, subprocess, sys, time
-job = json.load(sys.stdin)
-prompt = job["prompt"]
+argv = sys.argv[1:]
+prompt = argv[-1]
 match = re.search(r"LAG-\\d+", prompt)
 ident = match.group(0) if match else "LAG-0"
 log = os.environ["FAKE_ENGINE_LOG"]
@@ -425,8 +425,10 @@ def write(path, text):
         fh.write(text)
 if "NIGHTLY_PLAN" in prompt:
     note("plan %s" % ident)
-    note("plan-turns " + str(job["turns"]))
-    note("plan-mode " + job["mode"])
+    if "--max-turns" in argv:
+        note("plan-turns " + argv[argv.index("--max-turns") + 1])
+    if "--disallowedTools" in argv:
+        note("plan-disallowed " + argv[argv.index("--disallowedTools") + 1])
     if os.environ.get("FAKE_PLAN_WRITES"):
         write("stray_from_plan.py", "x = 1\\n")
     found = re.search(r"(\\d+)-line PR limit", prompt)
@@ -459,22 +461,26 @@ if "Split Ticket" in prompt and "Reply with only JSON" in prompt:
          "est_lines": est, "depends_on": [], "test_target": "tests/test_second.py"}]}))
     sys.exit(0)
 note("start %s %s" % (ident, os.getcwd()))
-if job["protected"]:
+if "--settings" in argv:
+    settings = open(argv[argv.index("--settings") + 1]).read()
     with open(os.environ["FAKE_ENGINE_SETTINGS_LOG"], "w") as fh:
-        json.dump(job["protected"], fh)
-if job["mcp"]:
-    config = json.dumps(job["mcp"])
+        fh.write(settings)
+    note("settings " + ("deny" if '"deny"' in settings else "open"))
+if "--mcp-config" in argv and not argv[argv.index("--mcp-config") + 1].startswith("{"):
+    config = open(argv[argv.index("--mcp-config") + 1]).read()
     note("mcp " + ("heim-tools" if "heim-tools" in config else "other")
          + " " + ("server.py" if "server.py" in config else "no-server")
          + " " + ("LAG-2" if "LAG-2" in config else "no-issue"))
-    note("web only" if "--web-only" in config and job["mode"] == "errand" else "not isolated")
+    note("web only" if "--web-only" in config and "--strict-mcp-config" in argv
+         and "--tools" in argv and not argv[argv.index("--tools") + 1] else "not isolated")
     note("mcpkeys " + ("linearkey yes" if os.environ.get("LINEAR_API_KEY")
                        else "linearkey no"))
-if job["system"]:
-    extra = job["system"]
+if "--append-system-prompt" in argv:
+    extra = argv[argv.index("--append-system-prompt") + 1]
     note("system " + ("rules" if "keep changes small" in extra else "no-rules") +
          " " + ("python" if "Use pytest" in extra else "no-stack"))
-note("turns " + str(job["turns"]))
+if "--max-turns" in argv:
+    note("turns " + argv[argv.index("--max-turns") + 1])
 modes = dict(part.split(":", 1) for part in
              os.environ.get("FAKE_ENGINE_MODES", "").split(",") if part)
 mode = modes.get(ident, os.environ.get("FAKE_ENGINE_MODE", ""))
@@ -688,13 +694,7 @@ class NightCase(unittest.TestCase):
         self.make_repo()
         self.registry_path = self.tmp / "repos.toml"
         self.write_registry()
-        self.engine_script = self.write_script("fake_engine", ENGINE)
-        from unittest.mock import patch
-        for name, value in [("build_argv", lambda _: [sys.executable, str(self.engine_script)]),
-                            ("worker_env", lambda _, web: nightly.clean_env())]:
-            mock = patch.object(nightly.Engine, name, value)
-            mock.start()
-            self.addCleanup(mock.stop)
+        self.write_script("ollama", ENGINE)
         self.gh_script = self.write_script("gh", GH)
         self.config_path = self.tmp / "nightly.toml"
         self.work_root = self.tmp / "work"
@@ -816,6 +816,7 @@ work_root = {json.dumps(str(self.work_root))}
 log_dir = {json.dumps(str(self.tmp / "logs"))}
 lock = {json.dumps(str(self.tmp / "lock"))}
 guides = {json.dumps(str(self.guides))}
+claude_settings = {json.dumps(str(self.tmp / "claude-settings.json"))}
 """)
 
     def make_night(self, tickets, clock, dry_run=False, issue=None, quota=None,
@@ -1069,6 +1070,24 @@ class PickOnlyTest(NightCase):
         self.assertFalse(self.engine_log.exists())
 
 
+class EngineCommandTest(unittest.TestCase):
+    def test_the_engine_call_is_claude_code_via_ollama(self):
+        engine = nightly.Engine({
+            "model": "deepseek-v4.1-flash:1214-cloud",
+            "launch": "ollama launch claude --model {model} --yes -- "
+                      "--permission-mode bypassPermissions -p",
+        })
+        argv = engine.build_argv("PROMPT", "RULES", "/tmp/settings.json")
+        self.assertEqual(argv[:7], ["ollama", "launch", "claude", "--model",
+                                    "deepseek-v4.1-flash:1214-cloud", "--yes", "--"])
+        self.assertIn("--permission-mode", argv)
+        self.assertEqual(argv[argv.index("--settings") + 1], "/tmp/settings.json")
+        self.assertEqual(argv[argv.index("--append-system-prompt") + 1], "RULES")
+        self.assertEqual(argv[argv.index("--max-turns") + 1], "150")
+        self.assertLess(argv.index("--settings"), argv.index("-p"))
+        self.assertEqual(argv[-1], "PROMPT")
+
+
 class DenyListTest(NightCase):
     def test_each_attempt_gets_guides_and_a_deny_list(self):
         guardrails = self.tmp / "guardrails"
@@ -1079,11 +1098,13 @@ class DenyListTest(NightCase):
                                 guardrails=guardrails)
         self.assertEqual(night.run(), 0)
         lines = self.engine_lines()
+        self.assertIn("settings deny", lines)
         self.assertIn("system rules python", lines)
         self.assertIn("turns 150", lines)
         settings = self.settings_log.read_text()
-        for rule in (".github/", ".env", ".git/"):
-            self.assertIn(rule, json.loads(settings))
+        for rule in ("Bash(git push:*)", "Bash(gh:*)", "WebFetch",
+                     "Edit(.github/**)", "Write(.env)"):
+            self.assertIn(rule, settings)
 
 
 class GuidesTest(unittest.TestCase):
@@ -2032,7 +2053,7 @@ class PlanHardeningTest(PlanTest):
         self.night().run()
         lines = self.engine_lines()
         self.assertIn("plan-turns 30", lines)
-        self.assertIn("plan-mode plan", lines)
+        self.assertIn("plan-disallowed Bash,Edit,Write,NotebookEdit", lines)
         self.assertIn("turns 150", lines)
         branch = next(b for b in self.origin_branches() if b.startswith("nightly/lag-1"))
         self.assertFalse(self.origin_has("stray_from_plan.py", ref=branch))
