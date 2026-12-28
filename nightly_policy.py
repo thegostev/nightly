@@ -35,74 +35,117 @@ class NightBudget:
         self.reason = ""
         self.last = None
         self._fetched_at = None
-        self._missed_since = None
+        self.attempts = cfg.get("balance_attempts", 3)
+        if type(self.attempts) is not int or not 1 <= self.attempts <= 5:
+            raise ValueError("invalid balance_attempts")
+        self.deadline = math.inf
+        self.log = lambda message: None
+        self.code = ""
+        self.marker = self.path.with_suffix(".started")
 
-    def _record(self, used, reset):
-        if self.last is None:
+    def due(self):
+        return bool(self.reason or self._fetched_at is None or
+                    time.monotonic() - self._fetched_at >= self.balance_poll)
+
+    def _event(self, code, attempt, action):
+        age = ("unknown" if self._fetched_at is None else
+               f"{time.monotonic() - self._fetched_at:.1f}s")
+        detail = f"{code} attempt={attempt} last_used={self.last} age={age} action={action}"
+        self.log("quota " + detail)
+        return detail
+
+    def _halt(self, code, attempt, message="cannot verify balance or ledger"):
+        self.code = code
+        self.reason = message + " (" + self._event(code, attempt, "stop") + ")"
+        return self.reason
+
+    def _record(self, used, reset, attempt):
+        # A separate existence witness prevents a deleted ledger from
+        # silently granting another budget on restart. Adopt legacy ledgers.
+        try:
             try:
                 previous = json.loads(self.path.read_text())
             except FileNotFoundError:
+                if self.last is not None or self.marker.exists():
+                    return self._halt("ledger:missing", attempt)
                 previous = dict(used=used, spent=0, reset=reset)
-            self.last = percent(previous["used"])
-            self.spent = percent(previous["spent"])
-            self.reset = previous["reset"]
-        # A weekly rollover can hide spend just before the reset. Never grant a
-        # second allowance. A backwards reading may also be stale, so stop.
-        if self.reset != reset or used < self.last:
-            self.reason = "weekly meter reset or regressed during the Night"
-            return
-        self.spent = round(self.spent + used - self.last, 6)
-        self.last = used
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(mode="w", dir=self.path.parent,
-                                         delete=False) as f:
-            json.dump(dict(used=used, spent=self.spent, reset=reset), f)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(f.name, self.path)
+            last, spent = percent(previous["used"]), percent(previous["spent"])
+            identity = previous["reset"]
+            if not isinstance(identity, str) or not identity.strip() or spent > last:
+                raise ValueError()
+            if self.last is not None and (last, spent, identity) != (
+                    self.last, self.spent, self.reset):
+                return self._halt("ledger:changed", attempt)
+        except OSError as exc:
+            return self._halt("ledger_read:" + type(exc).__name__, attempt)
+        except (ValueError, TypeError, KeyError) as exc:
+            return self._halt("ledger_invalid:" + type(exc).__name__, attempt)
+        if identity != reset or used < last:
+            return self._halt("meter:reset" if identity != reset else "meter:regression",
+                              attempt, "weekly meter reset or regressed during the Night")
+        spent = round(spent + used - last, 6)
+        tmp = None
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="w", dir=self.path.parent,
+                                             delete=False) as f:
+                tmp = Path(f.name)
+                json.dump(dict(used=used, spent=spent, reset=reset), f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path)
+            self.marker.touch(mode=0o600)
+        except OSError as exc:
+            if tmp:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return self._halt("ledger_write:" + type(exc).__name__, attempt)
+        self.last, self.spent, self.reset = used, spent, reset
+        self._fetched_at = time.monotonic()
+        if used >= percent(self.quota.weekly_cap_pct):
+            return self._halt("weekly_cap", attempt, "weekly Ollama cap reached")
+        if spent >= self.cap - self.reserve:
+            return self._halt("night_cap", attempt,
+                              f"Night budget exhausted ({self.cap:g} points including reserve)")
+        self._event("balance:ok", attempt, "continue")
+        return ""
 
-    def check(self):
-        if self.reason:
+    def check(self, deadline=math.inf):
+        if self.reason or not self.due():
             return self.reason
-        now = time.monotonic()
-        due = (self._fetched_at is None or self.balance_poll <= 0
-               or now - self._fetched_at >= self.balance_poll)
-        if due:
-            self._fetched_at = now
-            try:
-                data = self.quota.refresh()
-            except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
-                data = None
-            if data is None:
-                # Before the first reading there is no baseline: stop at once.
-                # After one, tolerate a short unreadable window because the
-                # balance endpoint returns HTTP 429 under a burst.
-                if self.last is None:
-                    self.reason = "cannot verify weekly balance or Night ledger"
-                    return self.reason
-                if self._missed_since is None:
-                    self._missed_since = now
-                if now - self._missed_since >= self.balance_grace:
-                    self.reason = "cannot verify weekly balance or Night ledger"
-                    return self.reason
-                self._fetched_at = now - self.balance_poll + self.balance_retry
-            else:
+        # Synchronous by design. No new launch and no cached authorization
+        # during recovery. Never retry ledger errors or malformed readings.
+        end = min(deadline, self.deadline,
+                  time.monotonic() + (self.balance_grace or 10))
+        for attempt in range(1, self.attempts + 1):
+            left = end - time.monotonic()
+            if left <= 0:
+                return self._halt("balance:deadline", attempt)
+            self.quota.timeout = min(10, left)
+            data = self.quota.refresh()
+            if time.monotonic() >= end:
+                return self._halt("balance:deadline", attempt)
+            if data is not None:
                 try:
                     weekly = data["included"]["weekly"]
                     used = round(100 - percent(weekly["remaining_percent"]), 6)
-                    self._record(used, weekly.get("resets_at"))
-                except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
-                    self.reason = "cannot verify weekly balance or Night ledger"
-                    return self.reason
-                if not self.reason:
-                    self._missed_since = None
-        if self.reason:
-            return self.reason
-        if self.last is not None and self.last >= percent(self.quota.weekly_cap_pct):
-            self.reason = "weekly Ollama cap reached"
-        elif self.spent >= self.cap - self.reserve:
-            self.reason = f"Night budget exhausted ({self.cap:g} points including reserve)"
-        return self.reason
+                    reset = weekly["resets_at"]
+                    if not isinstance(reset, str) or not reset.strip():
+                        raise ValueError()
+                except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                    return self._halt("malformed:" + type(exc).__name__, attempt)
+                return self._record(used, reset, attempt)
+            code = self.quota.failure
+            transient = code.startswith(("transport:", "http:5")) or code in (
+                "http:408", "http:429")
+            delay = self.balance_retry * 2 ** (attempt - 1)
+            if (not transient or attempt == self.attempts or not self.balance_grace
+                    or time.monotonic() + delay >= end):
+                return self._halt(code, attempt)
+            self._event(code, attempt, "retry")
+            time.sleep(delay)
 
 
 class Capacity:
@@ -114,13 +157,16 @@ class Capacity:
         self.limit = int(gates.get("max_open_prs", 10))
         self.total_limit = int(gates.get("max_total_open_prs", 20))
         self.draft_limit = int(gates.get("max_draft_prs", 3))
+        self.observed = {}
         self.rows = {}
 
     def refresh(self):
+        self.observed = {}
         self.rows = {}
         for entry in self.registry.repos.values():
             repo = entry.get("github", "").lower()
             if repo and repo not in self.rows:
+                self.observed[repo] = time.monotonic()
                 self.rows[repo] = self.github.open_nightly_prs(entry)
 
     def refusal(self, ticket, files=(), draft=False):
@@ -143,7 +189,7 @@ class Capacity:
         for row in rows:
             head = row["headRefName"]
             if head == ticket.pause.get("branch"):
-                continue
+                return f"existing PR on {head}"
             if (head + "-").startswith(f"nightly/{ticket.identifier.lower()}-"):
                 return f"existing PR on {head}"
             overlap = set(files).intersection(row["paths"])
