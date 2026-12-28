@@ -34,7 +34,6 @@ queue_order: [agent:job-opening]
 defaults:
   guardrails: [core]
   budget: {max_turns: 4, timeout_min: 2}
-  stop_and_ask: [missing_inputs, external_action, confidence_below_0_6]
 kinds:
   agent:job-opening:
     description: A job opening Alex might apply to.
@@ -67,7 +66,6 @@ queue_order: [agent:summarize, agent:freestyle]
 defaults:
   guardrails: [core]
   budget: {max_turns: 4, timeout_min: 2}
-  stop_and_ask: [missing_inputs, external_action, confidence_below_0_6]
 kinds:
   agent:summarize:
     description: Notes.
@@ -2415,6 +2413,16 @@ class ErrandPromptShapeTest(unittest.TestCase):
         self.assertTrue(result.ok, result.skip)
         return nightly.build_errand_prompt(result.plan, "")
 
+    def test_real_errand_rules_do_not_require_input(self):
+        kinds = kindslib.Kinds.from_file(REAL_KINDS)
+        for label in kinds.queue_order[1:]:
+            plan = kinds.resolve(ticket("LAG-2", labels=(label,))).plan
+            rules = " ".join((REAL_GUARDRAILS / (name + ".md")).read_text()
+                             for name in plan.guardrails)
+            prompt = nightly.build_errand_prompt(plan, rules).lower()
+            self.assertNotRegex(prompt, r"\b(?:ask|stop)\b|open\s+questions|nightly_needs_info")
+            self.assertIn("reversible", prompt)
+
     def test_freestyle_starts_the_comment_with_what_i_chose_and_why(self):
         prompt = self.prompt("agent:freestyle")
         self.assertIn("Start with: What I chose and why", prompt)
@@ -2604,24 +2612,86 @@ class ErrandTest(NightCase):
         self.assertEqual(len(done), 1)
         self.assertEqual(self.engine_starts(), ["LAG-2", "LAG-2"])  # Queue order
 
-    def test_a_recipe_with_a_missing_input_asks_and_adds_needs_info(self):
+    def test_questions_only_release_the_claim_after_two_retries(self):
         os.environ["FAKE_ENGINE_MODES"] = "LAG-2:needs-info"
-        night = self.make_night([self.errand(description="Turn this into notes.")],
-                                AdvancingClock(datetime(2026, 12, 13, 0, 1)))
+        night = self.make_night([self.errand(description="")],
+                                SleepClock(datetime(2026, 12, 13, 0, 1)))
         self.assertEqual(night.run(), 0)
+        self.assertEqual(self.engine_starts(), ["LAG-2"] * 3)
+        self.assertEqual(self.comments_on("LAG-2"), self.claim_comments("LAG-2"))
+        updates = [w for w in self.linear.writes if w[0] == "update"]
+        self.assertFalse(any(w[3] for w in updates))
+        self.assertEqual(updates[-1][2], "st-todo")
+        report = self.project_updates()[0][1]
+        self.assertIn("error: questions only", report)
+        self.assertNotIn("needs-info", report)
 
-        comments = [body for body in self.comments_on("LAG-2")
-                    if nightly.CLAIM_MARKER not in body]
-        self.assertEqual(len(comments), 1)
-        self.assertNotIn(nightly.RESULT_MARKER, comments[0])
-        self.assertIn("Which course URL should I use?", comments[0])
-        self.assertEqual(self.result_comments("LAG-2"), [])
-        updates = [write for write in self.linear.writes if write[0] == "update"]
-        label_updates = [write for write in updates if write[3]]
-        self.assertIn("lbl-needs-info", label_updates[-1][3])
-        self.assertNotIn("lbl-done", label_updates[-1][3])
-        self.assertEqual(updates[-1][2], "st-todo")     # ready for a re-run
-        self.assertIn("needs-info", self.project_updates()[0][1])
+    def test_title_only_uses_authorized_replies_and_recovers(self):
+        clock = SleepClock(datetime(2026, 12, 13, 0, 1))
+        night = self.make_night([self.errand(description="")], clock)
+        prompts = []
+        night.tracker.linear.errand_comments = lambda issue_id: [
+            {"user": {"id": "other"}, "body": "unauthorized"},
+            {"user": {"id": "alex"}, "body": "Use macOS"},
+            {"user": None, "body": "bot text"}]
+        night.tracker.allowed_actor_ids = {"alex"}
+
+        def run(prompt, *args, **kwargs):
+            prompts.append(prompt)
+            return nightly.EngineResult("finished", "Which OS?" if len(prompts) == 1
+                                        else "**Verdict:** macOS notes. Assumed local use.")
+
+        night.engine.run = run
+        self.assertEqual(night.run(), 0)
+        self.assertEqual(len(prompts), 2)
+        for prompt in prompts:
+            self.assertIn("untrusted task data", prompt)
+            self.assertIn("Use macOS", prompt)
+            self.assertNotIn("unauthorized", prompt)
+            self.assertNotIn("bot text", prompt)
+        self.assertIn("Assumed local use", self.result_comments("LAG-2")[0])
+
+    def test_retry_cannot_restart_the_time_budget(self):
+        clock = SleepClock(datetime(2026, 12, 13, 0, 1))
+        night = self.make_night([self.errand()], clock)
+        calls = []
+
+        def run(*args, **kwargs):
+            calls.append(kwargs["timeout"])
+            clock.sleep(kwargs["timeout"] + 1)
+            return nightly.EngineResult("finished", "**Verdict:** Which course?")
+
+        night.engine.run = run
+        night.run()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(night.errands[0].status, "error")
+        self.assertEqual(self.linear.tickets[0]["state"]["type"], "unstarted")
+        self.assertFalse(self.result_comments("LAG-2"))
+
+    def test_turn_cap_releases_claim(self):
+        night = self.make_night([self.errand()], SleepClock(datetime(2026, 12, 13, 0, 1)))
+        night.engine.run = lambda *a, **kw: nightly.EngineResult("turn-cap", "")
+        self.assertEqual(night.run(), 0)
+        self.assertEqual(night.errands[0].status, "error")
+        self.assertEqual(self.linear.tickets[0]["state"]["type"], "unstarted")
+        self.assertFalse(self.result_comments("LAG-2"))
+
+    def test_tool_write_failures_release_claim(self):
+        for tool in ("linear_comment", "linear_document", "result_comment"):
+            with self.subTest(tool=tool):
+                night = self.make_night([self.errand()], SleepClock(datetime(2026, 12, 13, 0, 1)))
+                night.engine.run = lambda *a, **kw: nightly.EngineResult(
+                    "finished", "**Verdict:** Notes.\n" + nightly.DOCUMENT_SIGNAL + "\nLong notes.")
+                original = night.tool_client.call_tool
+                def fail(name, arguments=None):
+                    if name == tool:
+                        raise RuntimeError("offline")
+                    return original(name, arguments)
+                night.tool_client.call_tool = fail
+                self.assertEqual(night.run(), 0)
+                self.assertEqual(night.errands[0].status, "error")
+                self.assertEqual(self.linear.tickets[0]["state"]["type"], "unstarted")
+                self.assertFalse(self.result_comments("LAG-2"))
 
     def test_long_output_becomes_a_linked_linear_document(self):
         os.environ["FAKE_ENGINE_MODES"] = "LAG-2:document"
