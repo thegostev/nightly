@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import http.client
 import importlib.util
 import json
 import os
@@ -411,7 +412,8 @@ def run(args, cwd=None, timeout=120, extra_env=None):
                               timeout=timeout, env=clean_env(extra_env))
         return proc.returncode, (proc.stdout + proc.stderr).strip()
     except subprocess.TimeoutExpired as e:
-        out = (e.stdout or "") + (e.stderr or "")
+        out = "".join(x.decode(errors="replace") if isinstance(x, bytes) else x or ""
+                      for x in (e.stdout, e.stderr))
         return 124, f"timed out after {timeout}s\n{clip(out, 4000)}"
     except FileNotFoundError as e:
         return 127, str(e)
@@ -492,6 +494,68 @@ def claude_settings_path_for(config):
 
 
 # ---------- Registry ----------
+
+def matches_remote(url, repo):
+    match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
+                         r"([\w.-]+/[\w.-]+?)(?:\.git)?/?", url, re.I)
+    return bool(match and match[1].lower() == repo.lower())
+
+
+def readiness(entry):
+    """Probe the registered source, never run project code in the live clone."""
+    try:
+        src = Path(entry.get("path") or "").expanduser()
+        if not entry.get("path"):
+            return "absent path"
+        src.stat()
+        if not src.is_dir() or not os.access(src, os.R_OK | os.X_OK):
+            return "inaccessible path"
+        code, root = git(["rev-parse", "--show-toplevel"], src)
+        if code or Path(root).resolve() != src.resolve():
+            return "wrong Git root"
+        for flags in ([], ["--push"]):
+            code, remote = git(["remote", "get-url", *flags, "--all", "origin"], src)
+            if code or not matches_remote(remote, entry.get("github") or ""):
+                return "wrong origin remote"
+        checks = entry.get("checks", {})
+        if not isinstance(checks, dict):
+            return "invalid checks"
+        commands = list(checks.values())
+        setup = entry.get("setup")
+        if setup is not None and setup is not False:
+            commands.insert(0, setup)
+        for command in commands:
+            if not isinstance(command, str) or not command.strip():
+                return "invalid setup/check command"
+            if run([SHELL, "-n", "-c", command], src)[0]:
+                return "invalid setup/check syntax"
+            words = shlex.split(command)
+            if not words:
+                return "invalid setup/check command"
+            # Setup can supply local executables for the subsequent checks.
+            if (not setup or command == setup) and re.fullmatch(r"[\w.-]+", words[0]):
+                if run([SHELL, "-lc", "command -v " + shlex.quote(words[0])],
+                       src, timeout=10)[0]:
+                    return "missing setup/check executable"
+        for _ in range(2):
+            code, output = git(["fetch", "origin", "refs/heads/main:refs/remotes/origin/main"],
+                               src, timeout=60)
+            if not code:
+                break
+            if "couldn't find remote ref" in output.lower():
+                return "missing origin/main"
+        if code:
+            return "fetch unavailable after two tries"
+        if git(["rev-parse", "--verify", "--quiet", "origin/main^{commit}"], src)[0]:
+            return "missing origin/main"
+        return ""
+    except FileNotFoundError:
+        return "absent path"
+    except (OSError, RuntimeError):
+        return "inaccessible path"
+    except (ValueError, TypeError):
+        return "invalid repository configuration"
+
 
 class Registry:
     """The shared repo map. Nightly routes; it never edits or shows this to the model."""
@@ -752,11 +816,11 @@ class Linear:
         if not ((data.get("data") or {}).get("issueRelationCreate") or {}).get("success"):
             raise SetupError("Linear refused to add the blocking edge")
 
-    def project_update(self, project_id, body):
+    def project_update(self, project_id, body, health="onTrack"):
         query = """mutation($input: ProjectUpdateCreateInput!) {
           projectUpdateCreate(input: $input) { success }
         }"""
-        data = self._query(query, {"input": {"projectId": project_id, "body": body}})
+        data = self._query(query, {"input": {"projectId": project_id, "body": body, "health": health}})
         if not ((data.get("data") or {}).get("projectUpdateCreate") or {}).get("success"):
             raise SetupError("Linear refused the Night report")
 
@@ -792,20 +856,31 @@ class Quota:
         self.api_key = setting(env, "OLLAMA_API_KEY", "")
         self._fetch = fetch or self._http
         self._data = None
+        self.timeout = 10
+        self.failure = ""
 
     def _http(self):
         request = urllib.request.Request(self.url)
         if self.api_key:
             request.add_header("Authorization", f"Bearer {self.api_key}")
-        try:
-            with urllib.request.urlopen(request, timeout=10) as response:
-                return json.loads(response.read().decode() or "{}")
-        except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError):
-            return None
+        with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            return json.loads(response.read().decode())
 
     def refresh(self):
-        data = self._fetch()
-        self._data = data if isinstance(data, dict) else None
+        self._data = None
+        self.failure = ""
+        try:
+            data = self._fetch()
+            if isinstance(data, dict):
+                self._data = data
+            else:
+                self.failure = "transport:empty" if data is None else "malformed:shape"
+        except urllib.error.HTTPError as exc:
+            self.failure = f"http:{exc.code}"
+        except (OSError, http.client.HTTPException) as exc:
+            self.failure = "transport:" + type(exc).__name__
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
+            self.failure = "malformed:" + type(exc).__name__
         return self._data
 
     def _data_or_refresh(self):
@@ -1029,9 +1104,10 @@ def make_work_copy(ticket, work_root, clock=datetime.now):
     src = Path(ticket.entry.get("path") or "").expanduser()
     if not (src / ".git").exists():
         raise AttemptError(f"repo {ticket.repo} is not a git checkout at {src}")
-    code, out = git(["fetch", "origin"], src, timeout=180)
-    if code != 0:
-        raise AttemptError(f"git fetch failed in {src}: {clip(out, 500)}")
+    if not getattr(ticket, "preflighted", False):
+        code, out = git(["fetch", "origin"], src, timeout=180)
+        if code != 0:
+            raise AttemptError(f"git fetch failed in {src}: {clip(out, 500)}")
     code, out = git(["rev-parse", "--verify", "--quiet", "origin/main"], src)
     if code != 0:
         raise AttemptError(f"{ticket.repo} has no origin/main")
@@ -1193,8 +1269,10 @@ class Engine:
         deadline = time.monotonic() + limit
         kwargs = dict(plan=plan, read_only=read_only, turn_cap=turn_cap,
                       mcp_config=mcp_config, keep_secrets=keep_secrets)
-        if budget and budget.check():
+        if budget and budget.check(deadline):
             return EngineResult("budget", budget.reason)
+        if time.monotonic() >= deadline:
+            return EngineResult("timed-out", "")
         prefer_meta = bool(budget and budget.quota.session_exhausted())
         if not prefer_meta:
             result = self._run_provider(prompt, worktree, system_extra, settings_path,
@@ -1212,8 +1290,11 @@ class Engine:
         remaining = int(deadline - time.monotonic())
         if remaining <= 0 or not self._reserve_meta():
             return result
-        if budget and budget.check():
+        if budget and budget.check(deadline):
             return EngineResult("budget", budget.reason)
+        remaining = int(deadline - time.monotonic())
+        if remaining <= 0:
+            return EngineResult("timed-out", "")
         log(f"engine failover: Ollama -> Meta ({self.meta_calls}/{self.meta_max_calls} calls)")
         if not prefer_meta and not (plan or read_only):
             prompt = ("The previous provider failed. Inspect the existing worktree, git status "
@@ -1267,11 +1348,28 @@ class Engine:
             left = max(0, deadline - time.monotonic())
             try:
                 out, diagnostics = proc.communicate(timeout=min(left, budget.poll) if budget else left)
-                if budget:
-                    budget.check()
+                if budget and budget.check():
+                    return EngineResult("budget", budget.reason)
                 break
             except subprocess.TimeoutExpired:
-                exhausted = budget and budget.check()
+                # The child has its own process group. Freeze it while a due
+                # reading is verified, including any rate-limit backoff.
+                exhausted = False
+                if budget and budget.due():
+                    try:
+                        os.killpg(proc.pid, signal.SIGSTOP)
+                        exhausted = budget.check(deadline)
+                        if not exhausted and time.monotonic() < deadline:
+                            os.killpg(proc.pid, signal.SIGCONT)
+                    except ProcessLookupError:
+                        pass
+                    except BaseException:
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        proc.communicate()
+                        raise
                 if not exhausted and time.monotonic() < deadline:
                     continue
                 try:
@@ -1508,7 +1606,9 @@ def run_checks(worktree, entry, timeout=None):
 
 
 def is_protected(path, patterns):
-    rel = str(path).removeprefix("./")
+    rel = os.path.normpath(str(path).replace("\\", "/"))
+    if rel.startswith(("/", "../")) or rel == "..":
+        return True
     for pattern in patterns:
         p = str(pattern).removeprefix("./")
         if p.endswith("/"):
@@ -1517,6 +1617,28 @@ def is_protected(path, patterns):
         elif rel == p or rel.startswith(p + "/") or p in Path(rel).parts:
             return True
     return False
+
+
+def target_conflict(issue, entry, units=()):
+    # Only explicit target declarations and structured plan paths qualify.
+    paths = []
+    for line in (issue.get("description") or "").splitlines():
+        match = re.match(r"^\s*(?:[-*]\s*)?(?:target(?: paths?| files?)?|files? to (?:change|edit))"
+                         r"\s*:\s*(.+)$", line.replace("**", ""), re.I)
+        if match:
+            paths.extend(part.strip(" \t"+chr(96)+"'\"") for part in match[1].split(","))
+    for unit in units:
+        if not isinstance(unit, dict) or not isinstance(unit.get("files", []), list):
+            return "invalid planned file list"
+        paths.extend(unit.get("files", []))
+        if unit.get("test_target"):
+            paths.append(unit["test_target"])
+    for path in paths:
+        if not isinstance(path, str):
+            return "invalid planned file list"
+        if is_protected(path, entry.get("protected") or DEFAULT_PROTECTED):
+            return "protected target requires human review"
+    return ""
 
 
 @dataclass
@@ -1568,10 +1690,10 @@ class Gates:
                            f"(limit {HARD_COMMIT_LINES})")
             if lines > SOFT_COMMIT_LINES:
                 oversized.append((sha, lines))
-        code, names = git(["diff", "--name-only", "origin/main...HEAD"], wc.path)
+        code, names = git(["diff", "--no-renames", "--name-only", "-z", "origin/main...HEAD"], wc.path)
         if code != 0:
             return GateResult(False, "git diff failed", names)
-        changed_paths = [name for name in names.splitlines() if name.strip()]
+        changed_paths = [name for name in names.split("\0") if name.strip()]
         patterns = entry.get("protected") or DEFAULT_PROTECTED
         bad = [name for name in changed_paths if is_protected(name, patterns)]
         if bad:
@@ -1645,7 +1767,7 @@ class GitHub:
         # --repo needs no checkout, even if the configured work path is absent.
         repo = entry["github"]
         code, out = run(["gh", "pr", "list", "--repo", repo, "--state", "open",
-                         "--limit", "500", "--json", "headRefName,isDraft,files,changedFiles"],
+                         "--limit", "500", "--json", "headRefName,isDraft,files,changedFiles,url"],
                         timeout=60)
         if code:
             return None
@@ -1665,14 +1787,45 @@ class GitHub:
         except (ValueError, KeyError, TypeError, AttributeError):
             return None
 
+    CI_REGISTRATION_GRACE_SECONDS = 90
+
     def wait_checks(self, wc, url):
-        code, out = run(["gh", "pr", "checks", url, "--watch", "--fail-fast"],
-                        wc.path, timeout=self.ci_timeout)
-        if code == 0:
-            return True, out
-        if "no checks reported" in out.lower():
-            return True, out
-        return False, out
+        start = time.monotonic()
+        deadline = start + self.ci_timeout
+        registration_deadline = start + self.CI_REGISTRATION_GRACE_SECONDS
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return "pending", "timed out waiting for CI"
+            code, out = run(["gh", "pr", "checks", url, "--json", "name,bucket,link"],
+                            wc.path, timeout=left)
+            if code == 124:
+                return "pending", "timed out waiting for CI"
+            absent = "no checks reported" in out.lower()
+            if absent:
+                buckets = set()
+            else:
+                try:
+                    rows = json.loads(out)
+                    buckets = {row["bucket"] for row in rows}
+                    if not isinstance(rows, list) or not buckets <= {
+                            "pass", "fail", "pending", "skipping", "cancel"}:
+                        raise ValueError()
+                except (TypeError, KeyError, ValueError):
+                    return "unknown", "GitHub checks unavailable"
+            if not buckets or buckets == {"skipping"}:
+                now = time.monotonic()
+                if now >= registration_deadline:
+                    return "absent", "no checks reported" if absent else "no checks ran"
+                time.sleep(max(0, min(10, registration_deadline - now, deadline - now)))
+                continue
+            if buckets & {"fail", "cancel"}:
+                return "failed", out
+            if "pending" not in buckets:
+                if code == 0 and "pass" in buckets:
+                    return "passed", out
+                return "unknown", "inconsistent GitHub check results"
+            time.sleep(max(0, min(10, deadline - time.monotonic())))
 
     def merge(self, wc, ref):
         """Squash-merge the PR; (ok, output). The branch is left for Alex to prune."""
@@ -1795,8 +1948,9 @@ class Tracker:
         if done:
             _labels, states = self.meta()
             done_id = states.get(self.done)
-            if done_id:
-                self.linear.update_issue(issue["id"], state_id=done_id)
+            if not done_id:
+                raise SetupError("Linear Done state unavailable")
+            self.linear.update_issue(issue["id"], state_id=done_id)
         return self.comment(issue, body)
 
     def record_plan(self, parent_issue, units, note):
@@ -1930,10 +2084,10 @@ class Tracker:
         if parent.get("id"):
             self.reconcile_split({"id": parent["id"]}, create=False)
 
-    def project_update(self, project_id, body):
+    def project_update(self, project_id, body, health="onTrack"):
         if self.dry_run:
             return False
-        self.linear.project_update(project_id, body)
+        self.linear.project_update(project_id, body, health=health)
         return True
 
 
@@ -1989,6 +2143,7 @@ class Outcome:
     repo: str = ""
     rollback: bool = False
     est_lines: int = 0          # plan estimate for this unit
+    delivery: dict = field(default_factory=dict)
     counted_lines: int = 0      # what the branch really changed
 
 
@@ -2029,6 +2184,8 @@ class Attempt:
         self.sleep = sleep_fn or time.sleep
         self.log = log_fn or log
         self.capacity = None
+        self.delivery = {"local": "not run", "CI": "not run", "merged": False,
+                         "deployed": False, "smoke": False, "Linear Done": False}
         self.gate_cfg = config.get("gates") or {}
         self.github_cfg = config.get("github") or {}
         self.split_cfg = config.get("splitting") or {}
@@ -2071,7 +2228,8 @@ class Attempt:
             return self.pause(ticket, wc, result.output, "night")
         if result.status == "quota-out":
             if self.quota is not None:
-                self.quota.refresh()
+                if not getattr(self.engine, "night_budget", None):
+                    self.quota.refresh()
                 remaining = self.quota.session_remaining()
                 if remaining is not None and remaining > 1.0:
                     return self.stop(
@@ -2081,7 +2239,8 @@ class Attempt:
             return self.pause(ticket, wc, f"{note}: the Ollama quota window ran out",
                               "quota")
         if result.status == "error" and self.quota is not None:
-            self.quota.refresh()
+            if not getattr(self.engine, "night_budget", None):
+                self.quota.refresh()
             if self.quota.session_exhausted():
                 return self.pause(ticket, wc,
                                   f"{note}: the Ollama quota window ran out", "quota")
@@ -2096,7 +2255,7 @@ class Attempt:
         """Stopped: keep the work (draft PR), then write the one Linear outcome."""
         pr = pr_url
         pushed_branch = ""
-        if not self.dry_run and wc is not None:
+        if not self.dry_run and wc is not None and self._safe_to_push(ticket, wc):
             if self.commits_ahead(wc) and not pr:
                 code, out = self.github.push(wc)
                 if code != 0:
@@ -2123,18 +2282,27 @@ class Attempt:
                             reason += "; draft PR failed: " + clip(made.error, 300)
         if self.tracker is not None:
             try:
-                self.tracker.stopped(ticket.issue, reason, pr, pushed_branch=pushed_branch)
+                self.tracker.stopped(ticket.issue, reason, pr, draft=not pr_url,
+                                     pushed_branch=pushed_branch)
             except Exception as e:      # a Linear hiccup must not end the Night
                 log(f"{ticket.identifier}: could not write the Stopped outcome: {e}")
         branch = wc.branch if wc is not None else ""
         log(f"{ticket.identifier}: stopped - {reason}" + (f" ({pr})" if pr else ""))
         return self.outcome(ticket, "stopped", reason, pr, branch)
 
+    def _safe_to_push(self, ticket, wc):
+        code, paths = git(["diff", "--no-renames", "--name-only", "-z", "origin/main...HEAD"],
+                          wc.path)
+        return not code and not any(is_protected(path, ticket.entry["protected"])
+                                    for path in paths.split("\0") if path)
+
     def pause(self, ticket, wc, reason, pause_kind="quota"):
         """Pause: push the branch, post the fixed marker, keep nothing local."""
         branch = ""
         stopped = ""
         if not self.dry_run and wc is not None:
+            if not self._safe_to_push(ticket, wc):
+                return self.stop(ticket, wc, "cannot safely push protected or unreadable diff")
             if self.commits_ahead(wc):
                 code, out = self.github.push(wc)
                 if code != 0:
@@ -2147,7 +2315,8 @@ class Attempt:
                 stopped = "nothing committed yet"
         resets = None
         if self.quota is not None and pause_kind == "quota":
-            self.quota.refresh()
+            if not getattr(self.engine, "night_budget", None):
+                self.quota.refresh()
             resets = self.quota.session_reset()
         if pause_kind == "night":
             resets_text = "not applicable; the next Night resumes it first"
@@ -2158,9 +2327,9 @@ class Attempt:
             resets_text = f"unknown; retrying every {minutes} minutes"
         if not self.dry_run and self.tracker is not None:
             try:
-                self.tracker.comment(ticket.issue,
-                                     pause_body(ticket, branch, stopped,
-                                                resets_text, reason))
+                body = pause_body(ticket, branch, stopped, resets_text, reason)
+                if body not in (ticket.issue.get("_comments") or []):
+                    self.tracker.comment(ticket.issue, body)
             except Exception as e:  # the branch is pushed; a lost marker is recoverable
                 log(f"{ticket.identifier}: could not write the Pause comment: {e}")
         log(f"{ticket.identifier}: paused ({reason})" + (f" on {branch}" if branch else ""))
@@ -2209,12 +2378,17 @@ class Attempt:
     def _wait_ci_with_fix(self, ticket, wc, pr, system_extra, gate):
         """Wait for CI with the configured fix rounds; returns (gate, stopped Outcome)."""
         if not ticket.entry.get("require_ci", True):
+            self.delivery["CI"] = "not required"
             return gate, None
         ci_fixes = int(float(self.github_cfg.get("ci_fix_rounds", 1)))
         for number in range(ci_fixes + 1):
-            ok, ci_out = self.github.wait_checks(wc, pr.url)
-            if ok:
+            state, ci_out = self.github.wait_checks(wc, pr.url)
+            self.delivery["CI"] = state
+            if state == "passed":
                 return gate, None
+            if state != "failed":
+                return gate, self.stop(ticket, wc, f"CI {state}: {ci_out}. "
+                                       "Verify checks on the existing PR.", pr.url)
             if number == ci_fixes:
                 return gate, self.stop(ticket, wc,
                                        "CI failed: " + clip(ci_out, 800), pr.url)
@@ -2258,8 +2432,9 @@ class Attempt:
                if not smoke_commands(entry) else "auto_merge is off for this repo")
         try:
             self.tracker.shipped(ticket.issue, pr.url, done=False,
-                                 note=f"The PR is green but not merged: {why}.")
+                                 note=f"CI {self.delivery['CI']}. PR not merged: {why}.")
         except Exception as e:
+            self.delivery["tracker_error"] = True
             self.log(f"{ticket.identifier}: could not write the green-PR comment: {e}")
         # No parent close here: a green PR is not merged work (ADR 0014).
 
@@ -2298,6 +2473,7 @@ class Attempt:
         merged, out = self.github.merge(wc, wc.branch)
         if not merged:
             return self.stop(ticket, wc, "merge failed: " + clip(out, 500), pr.url)
+        self.delivery["merged"] = True
         self.log(f"{ticket.identifier}: squash-merged {pr.url}")
 
         git(["fetch", "origin", "main"], wc.path, timeout=300)
@@ -2308,7 +2484,9 @@ class Attempt:
         if not ok:
             return self._rollback(ticket, wc, pr, merge_sha,
                                   "deploy failed: " + clip(out, 500))
+        self.delivery["deployed"] = bool(str(entry.get("deploy") or "").strip())
         ok, results = self.smoke_results(wc, entry)
+        self.delivery["smoke"] = ok
         if not ok:
             return self._rollback(ticket, wc, pr, merge_sha,
                                   "the Smoke test failed: " + smoke_reason(results))
@@ -2324,14 +2502,17 @@ class Attempt:
 
         if self.tracker is not None:
             try:
-                self.tracker.shipped(ticket.issue, pr.url, done=True)
+                self.tracker.shipped(ticket.issue, pr.url, done=True,
+                                     note=("Merged, deployed and Smoke-tested." if self.delivery["deployed"]
+                                           else "Merged and Smoke-tested. No deploy command configured."))
+                self.delivery["Linear Done"] = True
             except Exception as e:
                 self.log(f"{ticket.identifier}: could not write the Shipped outcome: {e}")
             try:
                 self.tracker.close_parent_if_done(ticket.issue)
             except Exception as e:
                 self.log(f"{ticket.identifier}: could not close the parent: {e}")
-        self.log(f"{ticket.identifier}: shipped to prod ({pr.url})")
+        self.log(f"{ticket.identifier}: merged and smoke verified ({pr.url})")
         return self.outcome(ticket, "shipped", "", pr.url, wc.branch)
 
     def _revert(self, ticket, wc, merge_sha, original_pr):
@@ -2357,6 +2538,10 @@ class Attempt:
             f"failed.\n\nOriginal PR: {original_pr}\n")
         if not made.url:
             return False, "", "revert PR failed: " + made.error
+        if ticket.entry.get("require_ci", True):
+            state, _ = self.github.wait_checks(wc, made.url)
+            if state != "passed":
+                return False, made.url, f"revert CI {state}, manual intervention needed"
         ok, out = self.github.merge(wc, branch)
         if not ok:
             return False, made.url, "revert PR merge failed: " + out
@@ -2371,6 +2556,8 @@ class Attempt:
         else:
             ok, out = False, "no merge commit was found to revert"
         if ok:
+            # Update the shared tracking ref before subsequent worktrees.
+            git(["fetch", "origin", "main"], wc.path, timeout=60)
             self.log(f"{ticket.identifier}: revert merged ({revert_url}); redeploying")
             deployed, deploy_out = self._deploy(wc, ticket.entry)
             if not deployed:
@@ -2380,7 +2567,8 @@ class Attempt:
                 after = "passed" if after_ok else "failed: " + smoke_reason(results)
         else:
             after = "could not run: " + clip(out, 300)
-        reason = (f"{first_reason}. Nightly reverted the merge"
+        status = "rolled back the merge" if ok else "could not confirm a revert"
+        reason = (f"{first_reason}. Nightly {status}"
                   + (f" in {revert_url}" if revert_url else "")
                   + f"; the Smoke test after the revert {after}.")
         if self.tracker is not None:
@@ -2388,7 +2576,7 @@ class Attempt:
                 self.tracker.stopped(ticket.issue, reason, pr.url, draft=False)
             except Exception as e:
                 self.log(f"{ticket.identifier}: could not write the rollback outcome: {e}")
-        self.log(f"{ticket.identifier}: rolled back - {reason}")
+        self.log(f"{ticket.identifier}: {status} - {reason}")
         return self.outcome(ticket, "stopped", reason, pr.url, wc.branch,
                             rollback=True)
 
@@ -2439,6 +2627,8 @@ class Attempt:
             if result.status != "finished":
                 return self._failure(ticket, wc, result, "the fix round")
             gate = self.gates.check(wc, ticket.entry)
+        self.delivery["local"] = ("passed" if ticket.entry.get("checks") else "not configured") \
+            if gate.ok else ("failed" if gate.reason == "checks failed" else "gate refused")
         if not gate.ok and is_size_refusal(gate.reason):
             return self._split(ticket, wc, gate.reason, system_extra)
         if not gate.ok:
@@ -2517,6 +2707,9 @@ class Attempt:
                 result.output, limit, max_units=max_units, margin=margin_pct / 100,
                 is_test_path=is_test_file, is_docs_path=is_docs)
             if not problems:
+                conflict = target_conflict(ticket.issue, ticket.entry, units)
+                if conflict:
+                    return None, self.stop(ticket, None, conflict)
                 return units, None
             rejection = "; ".join(problems)
             self.log(f"{ticket.identifier}: {what} {number} rejected: "
@@ -2584,6 +2777,7 @@ class Attempt:
 
     def _finish(self, outcome, wc, ticket):
         """Attach the per-unit numbers used by the Night log and report."""
+        outcome.delivery = self.delivery.copy()
         outcome.est_lines = int((ticket.unit or {}).get("est_lines") or 0)
         if wc is not None:
             code, out = git(["diff", "--numstat", "origin/main...HEAD"], wc.path)
@@ -2600,6 +2794,10 @@ class Attempt:
                                                clock=self.clock)
                     resumed = True
                 except AttemptError as e:
+                    # Only an explicitly absent ref justifies starting fresh.
+                    if "couldn't find remote ref" not in str(e) and "is not on origin" not in str(e):
+                        return self.outcome(ticket, "error", "cannot fetch paused branch, retry handoff",
+                                            branch=pause["branch"])
                     log(f"{ticket.identifier}: cannot resume from the Handoff "
                         f"({e}); starting fresh from origin/main")
             if not resumed:
@@ -2937,7 +3135,7 @@ class Night:
         self.engine = engine
         self.gates = gates
         self.github = github
-        self.work_root = work_root
+        self.work_root = Path(work_root).expanduser()
         self.tracker = tracker
         self.clock = clock
         self.dry_run = dry_run
@@ -2975,7 +3173,50 @@ class Night:
         self.fallback = (config.get("kinds") or {}).get("fallback_when_deferred", True)
         self.errand_candidates = set()
         self.suppressed = ""
+        self.exit_code = 0
+        self.report_delivery = "not posted"
+        self.deferred = {}
+        self.probes = {}
+        self.recovered = set()
+        self.conflicts = set()
         self.project_id = (config.get("report") or {}).get("project_id", "")
+
+    def _probe(self, ticket):
+        repo = ticket.repo
+        if repo in self.probes:
+            return self.probes[repo]
+        cause = self.probes[repo] = readiness(ticket.entry)
+        if cause:
+            self.log(f"{repo}: could not prepare the work copy ({cause})")
+        if self.dry_run:
+            return cause
+        # Notification state only. The queue and work state stay in Linear.
+        path = self.work_root / ".readiness" / (slug(repo) + ".txt")
+        try:
+            previous = path.read_text() if path.exists() else ""
+            if cause != previous:
+                if not cause:
+                    self.recovered.add(repo)
+                    self.log(f"{repo}: checkout recovered")
+                elif self.tracker:
+                    self.tracker.comment(ticket.issue, f"Nightly deferred {repo}: {cause}. "
+                                         "Repair the checkout or Registry on the scheduler.")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(cause)
+        except Exception as exc:
+            self.log(f"{repo}: readiness notification failed ({type(exc).__name__})")
+        return cause
+
+    def _refer(self, issue, reason):
+        ident = issue["identifier"]
+        if ident not in self.conflicts:
+            self.conflicts.add(ident)
+            self.log(f"{ident}: {reason}")
+            if self.tracker and not self.dry_run and self.queue.human not in label_names(issue):
+                try:
+                    self.tracker.stopped(issue, reason)
+                except Exception as exc:
+                    self.log(f"{ident}: referral failed ({type(exc).__name__})")
 
     def _load_kinds(self):
         """Load the shared resolver on first use; a bad file turns Errands off only."""
@@ -3087,12 +3328,86 @@ class Night:
         label = f"[{identifier}]({url})" if url else identifier
         return f"{label}: {title}" if title else label
 
+    def _actions(self):
+        actions = []
+        if self.budget and self.budget.code and self.budget.code not in ("weekly_cap", "night_cap"):
+            actions.append(f"Check {self.budget.code} on the scheduler. Preserve the ledger.")
+        if self.end_reason == "the Night window had already ended":
+            actions.append("Check the scheduler start time. The work window was missed.")
+        if self.exit_code == 2:
+            actions.append("Inspect the supervisor failure before restarting.")
+        if self.kinds_error:
+            actions.append("Repair the shared Kinds configuration.")
+        for repo, cause in self.probes.items():
+            if cause:
+                actions.append(f"Repair {repo} on the scheduler ({cause}).")
+        if self.conflicts:
+            actions.append("Review protected targets on " + ", ".join(sorted(self.conflicts)))
+        if any(rows is None for rows in self.capacity.rows.values()):
+            actions.append("Restore GitHub PR visibility before retrying deferred work.")
+        for o in self.outcomes:
+            if o.kind in ("error", "stopped"):
+                actions.append(f"Review {o.ticket} — {clip(o.reason, 150)}")
+            elif o.kind == "shipped" and not o.delivery.get("Linear Done"):
+                actions.append(f"Reconcile Linear Done for {o.ticket}.")
+            elif o.delivery.get("tracker_error"):
+                actions.append(f"Reconcile the existing PR for {o.ticket} in Linear.")
+        if any(e.status == "error" and not (self.budget and e.reason == self.budget.reason
+               and self.budget.code in ("weekly_cap", "night_cap")) for e in self.errands):
+            actions.append("Inspect failed Errands and their claim state.")
+        return actions
+
+    def _capacity_lines(self):
+        cap = self.capacity
+        if not cap.rows:
+            return []
+        total = ("unknown" if any(rows is None for rows in cap.rows.values()) else
+                 sum(not row["isDraft"] for rows in cap.rows.values() for row in rows))
+        lines = [f"Open Nightly PRs at last check — {total}/{cap.total_limit} regular globally."]
+        for repo, rows in sorted(cap.rows.items()):
+            age = int(time.monotonic() - cap.observed[repo])
+            count = sum(r == repo for r in self.deferred.values())
+            links = ""
+            regular = drafts = "unknown"
+            if rows is not None:
+                drafts = sum(r["isDraft"] for r in rows)
+                regular = len(rows) - drafts
+                links = " ".join(f"[#{r['url'].rsplit('/', 1)[-1]}]({r['url']})"
+                                 for r in rows if r.get("url"))
+            lines.append(f"- {repo} — {regular}/{cap.limit} regular, {drafts}/{cap.draft_limit} "
+                         f"drafts, {count} deferred, {age}s old. {links}".rstrip())
+        return lines
+
+    def _skip_lines(self, skipped):
+        groups = {}
+        for ident, info in sorted(skipped.items()):
+            reason = info["reason"]
+            group = next((p for p in ("blocked by", "open children", "state ", "has ",
+                                      "overlap with", "existing PR on", "no Kind defined")
+                          if reason.startswith(p)), reason)
+            groups.setdefault(group, []).append(ident)
+        lines = [f"**Skipped ({len(skipped)})**"]
+        for reason, ids in sorted(groups.items(), key=lambda pair: -len(pair[1])):
+            examples = ", ".join(self._link(i, skipped[i].get("url")) for i in ids[:3])
+            label = skipped[ids[0]]["reason"] if len(ids) == 1 else reason
+            lines.append(f"- {len(ids)} × {label} — {examples}")
+        if len(skipped) > 3 and not self.dry_run:
+            try:
+                root = self.work_root / ".reports"
+                root.mkdir(parents=True, mode=0o700, exist_ok=True)
+                with tempfile.NamedTemporaryFile(mode="w", dir=root, prefix="skips-",
+                                                 suffix=".json", delete=False) as f:
+                    json.dump({key: dict(reason=row["reason"], url=row.get("url"))
+                               for key, row in skipped.items()}, f)
+                    lines.append(f"Private issue index on scheduler: {Path(f.name).name}")
+            except OSError:
+                lines.append("Private skip index unavailable.")
+        return lines
+
     def report_lines(self):
         date = self.clock().strftime("%Y-%m-%d")
-        if self.budget:
-            self.budget.check()
-        elif self.quota is not None:
-            self.quota.refresh()        # usage after the last Attempt, not before it
+        if not self.budget and self.quota is not None and self.exit_code != 2:
+            self.quota.refresh()        # usage after the last Attempt
         shipped = [o for o in self.outcomes if o.kind == "shipped"]
         reviews = [o for o in self.outcomes if o.kind == "green-pr"]
         stopped = [o for o in self.outcomes if o.kind == "stopped"]
@@ -3113,7 +3428,7 @@ class Night:
         seen = {o.ticket for o in self.outcomes} | {e.ticket for e in self.errands}
         skipped = {ident: info for ident, info in self.skipped.items()
                    if ident not in seen}
-        if (not any((shipped, reviews, stopped, errors, paused, splits, dry, self.errands, self.budget))
+        if (not self._actions() and not any((shipped, reviews, stopped, errors, paused, splits, dry, self.errands, self.budget))
                 and not skipped):
             line = f"Nightly {date}: {why}. Weekly quota used: {used_text}."
             if self.kinds_error:
@@ -3129,7 +3444,13 @@ class Night:
                         f"/{len(self.errands)} done.")
         lines = [
             f"## Nightly {date}", "",
+            f"**{self.health}** · process exit {self.exit_code} · "
+            f"{len(errors)} errors, {len(stopped)} stopped, {len(reviews)} awaiting review, "
+            f"{len(shipped)} shipped, {len(skipped)} skipped.",
+            *[f"- {action}" for action in self._actions()],
             f"Night ended: {why}.",
+            *self._capacity_lines(),
+            *[f"Recovered checkout: {repo}" for repo in sorted(self.recovered)],
             summary, "",
         ]
         if self.budget:
@@ -3143,6 +3464,13 @@ class Night:
                          f"completed {sum(e.status == 'done' for e in self.errands)}, "
                          f"errors {sum(e.status == 'error' for e in self.errands)}. "
                          f"Suppression: {self.suppressed or 'none'}.")
+        for o in self.outcomes:
+            if o.delivery:
+                stages = ", ".join(f"{key} {value}" for key, value in o.delivery.items()
+                                   if not isinstance(value, bool) or value)
+                stages = stages.replace(" True", "")
+                link = f"[PR]({o.pr_url})" if o.pr_url else "no PR confirmed"
+                lines.append(f"- {o.ticket} — {link}, {stages}")
         if reviews:
             lines.extend(["", f"**Awaiting review ({len(reviews)})**"])
             for o in reviews:
@@ -3194,12 +3522,12 @@ class Night:
                              f" - {note}")
             lines.append("")
         if skipped:
-            lines.append(f"**Skipped ({len(skipped)})**")
-            for ident, info in sorted(skipped.items()):
-                link = self._link(ident, info.get("url", ""), info.get("title", ""))
-                lines.append(f"- {link} - {info['reason']}")
-            lines.append("")
+            lines.extend(self._skip_lines(skipped))
         return lines
+
+    @property
+    def health(self):
+        return "atRisk" if self._actions() else "onTrack"
 
     def post_report(self):
         body = "\n".join(self.report_lines())
@@ -3210,12 +3538,25 @@ class Night:
             self.log("Night report not posted: report.project_id is not set")
             return
         try:
-            self.tracker.project_update(self.project_id, body)
+            self.tracker.project_update(self.project_id, body, health=self.health)
+            self.report_delivery = "acknowledged"
             self.log("Night report posted on the Nightly project")
         except Exception as e:
-            self.log(f"Night report could not be posted: {e}")
+            self.report_delivery = "failed"
+            self.log(f"Night report could not be posted: {type(e).__name__}")
 
     def run(self):
+        try:
+            return self._run()
+        except Exception as exc:
+            self.exit_code = 2
+            self.end_reason = f"supervisor error ({type(exc).__name__})"
+            self.log(f"exit=2 health=atRisk reason={self.end_reason}")
+            if self.report_delivery == "not posted":
+                self.post_report()
+            raise
+
+    def _run(self):
         night = self.config.get("night") or {}
         start = parse_hhmm(night.get("start", "00:01"), "start")
         end = parse_hhmm(night.get("end", "06:00"), "end")
@@ -3236,6 +3577,7 @@ class Night:
             self.log("the Night window has already ended")
             self.end_reason = "the Night window had already ended"
             self.post_report()
+            self.log(f"exit=0 health={self.health} report={self.report_delivery}")
             return 0
         self.log(f"Night window {now:%Y-%m-%d %H:%M} -> {end_at:%Y-%m-%d %H:%M}")
 
@@ -3243,6 +3585,8 @@ class Night:
             cfg = self.config.get("quota") or {}
             directory = Path(cfg.get("ledger_dir", "~/Library/Application Support/nightly"))
             self.budget = NightBudget(self.quota, directory / f"budget-{start_at.date()}.json", cfg)
+            self.budget.log = self.log
+            self.budget.deadline = time.monotonic() + (end_at - now).total_seconds()
             self.engine.night_budget = self.budget
         brake_count = int(night.get("brake_count", 3))
         stopped_in_row = 0
@@ -3276,12 +3620,20 @@ class Night:
             self._load_kinds()
             self.queue.kinds = self.kinds
             ranked, skipped = self.queue.collect(self.issue, self.split_parents)
+            previous = {i: row["reason"] for i, row in self.skipped.items()}
+            changed = unchanged = 0
             for issue, reason, unroutable in skipped:
                 ident = issue.get("identifier", "?")
                 self.skipped[ident] = {"reason": reason,
                                        "url": issue.get("url", ""),
                                        "title": issue.get("title", "")}
-                self.log(f"skip {ident}: {reason}")
+
+                if previous.get(ident) != reason:
+                    changed += 1
+                    if changed <= 5:
+                        self.log(f"skip {ident}: {reason}")
+                else:
+                    unchanged += 1
                 if unroutable and self.tracker is not None and not self.issue:
                     try:
                         self.tracker.comment_once(
@@ -3290,10 +3642,21 @@ class Night:
                         self.log(f"could not write the missing-repo comment: {e}")
                 if issue.get("_split_parent") and self.tracker is not None:
                     try:
+                        units = plan_units_from(issue.get("_comments") or [])
+                        if units:
+                            _, entry, refusal = self.queue.registry.route(issue)
+                            if refusal:
+                                continue
+                            conflict = target_conflict(issue, entry, units)
+                            if conflict:
+                                self._refer(issue, conflict)
+                                continue
                         self.tracker.reconcile_split(
                             issue, bodies=issue.get("_comments"), log_fn=self.log)
                     except Exception as e:
                         self.log(f"could not reconcile split parent {ident}: {e}")
+            if skipped:
+                self.log(f"Queue skipped {len(skipped)} ({changed} changed, {unchanged} unchanged)")
             ranked = [t for t in ranked if t.identifier not in self.attempted]
             for ticket in ranked:
                 if ticket.repo not in self.rolled_back:
@@ -3306,23 +3669,30 @@ class Night:
                          "rolled back earlier this Night")
             ranked = [t for t in ranked if t.repo not in self.rolled_back]
             deferred, keep = [], []
+            self.deferred = {o.ticket: self.queue.registry.repos[o.repo]["github"].lower()
+                             for o in self.outcomes if o.pause_kind == "deferred"}
             if ranked:
                 self.capacity.refresh()
             for candidate in ranked:
                 unit = read_tagged(UNIT_TAG, candidate.description)
                 files = unit.get("files", []) if isinstance(unit, dict) else []
-                if not isinstance(files, list) or not all(isinstance(f, str) for f in files):
-                    reason = "invalid planned file list"
+                reason = target_conflict(candidate.issue, candidate.entry,
+                                         [unit] if unit is not None else [])
+                if reason:
+                    self._refer(candidate.issue, reason)
                 else:
-                    reason = self.capacity.refusal(candidate, files)
+                    reason = self.capacity.refusal(candidate, files) or self._probe(candidate)
+                    candidate.preflighted = not reason
                 if not reason:
                     keep.append(candidate)
                     continue
                 deferred.append(reason)
+                self.deferred[candidate.identifier] = candidate.entry["github"].lower()
                 self.skipped[candidate.identifier] = {
                     "reason": reason, "url": candidate.issue.get("url", ""),
                     "title": candidate.title}
-                self.log(f"skip {candidate.identifier}: {reason}")
+                if previous.get(candidate.identifier) != reason:
+                    self.log(f"skip {candidate.identifier}: {reason}")
             ranked = feature_order(keep, self.queue.last_issues, self.active_parent)
             decision = self.budget_decision(end_at)
             if decision == "stop":
@@ -3427,10 +3797,18 @@ class Night:
         stopped = sum(1 for o in self.outcomes if o.kind == "stopped")
         split = sum(1 for o in self.outcomes if o.kind == "split")
         paused = sum(1 for o in self.outcomes if o.kind == "paused")
+        if any(o.pr_url for o in self.outcomes):
+            self.capacity.refresh()  # publication can change the last admission snapshot
+        self.exit_code = exit_code
+        errors = sum(o.kind == "error" for o in self.outcomes)
+        for action in self._actions():
+            self.log("Action: " + action)
         self.log(f"Night done: {len(self.outcomes)} Attempts, {shipped} shipped, "
                  f"{green} green PRs, {split} split, {paused} paused, {dry} dry-run, "
-                 f"{stopped} stopped")
+                 f"{stopped} stopped, {errors} errors")
         self.post_report()
+        self.log(f"exit={exit_code} health={self.health} report={self.report_delivery} "
+                 f"reason={self.end_reason}")
         return exit_code
 
 

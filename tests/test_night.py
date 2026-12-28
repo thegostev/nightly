@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -232,7 +233,8 @@ class FakeLinear:
         self.writes.append(("document", issue_id, title, content))
         return url
 
-    def project_update(self, project_id, body):
+    def project_update(self, project_id, body, health="onTrack"):
+        self.health = health
         self.project_updates.append((project_id, body))
         self.writes.append(("project-update", project_id, body))
 
@@ -654,7 +656,9 @@ if args[:2] == ["pr", "checks"]:
     pause = os.environ.get("FAKE_GH_CHECKS_SLEEP")
     if pause:
         time.sleep(float(pause))
-    sys.exit(1 if os.environ.get("FAKE_GH_CHECKS") == "fail" else 0)
+    state = os.environ.get("FAKE_GH_CHECKS", "pass")
+    print(json.dumps([] if state == "absent" else [{"bucket": state}]))
+    sys.exit(1 if state == "fail" else 0)
 if args[:2] == ["pr", "merge"]:
     branch = args[2]
     origin = os.environ["FAKE_ORIGIN"]
@@ -684,6 +688,11 @@ class NightCase(unittest.TestCase):
         self.settings_log = self.tmp / "engine-settings.json"
         self.gh_log = self.tmp / "gh.log"
         self.origin = self.tmp / "origin.git"
+        # Test remotes are real local bare repositories, never production URLs.
+        local = patch.object(nightly, "matches_remote",
+                             side_effect=lambda url, repo: url == str(self.origin))
+        local.start()
+        self.addCleanup(local.stop)
         self.src = self.tmp / "demo"
         self.guides = self.tmp / "guides"
         self.guides.mkdir()
@@ -788,6 +797,7 @@ url = "http://localhost:11434/api/balance"
 weekly_cap_pct = 70
 retry_minutes = 10
 balance_poll_seconds = 0
+balance_retry_seconds = 0
 
 [splitting]
 max_subtickets = {max_subs}
@@ -1347,7 +1357,9 @@ class GateNightTest(NightCase):
 
     def test_protected_path_stops_the_attempt(self):
         self.assertEqual(self.run_with("protected"), 0)
-        self.assert_stopped_with_reason("protected paths changed")
+        self.assertFalse(self.pr_creates())
+        self.assertEqual(self.origin_branches(), ["main"])
+        self.assertIn("protected paths changed", self.comments_on("LAG-1")[-1])
 
     def test_a_hard_sized_commit_stops_the_attempt(self):
         self.assertEqual(self.run_with("bigcommit"), 0)
@@ -1414,7 +1426,8 @@ class InfraFailureTest(NightCase):
                           if write[0] == "update"])
         self.assertTrue(any("could not prepare the work copy" in line
                             for line in self.logs))
-        self.assertIn("**Errors (1)**", self.project_updates()[0][1])
+        self.assertEqual(night.outcomes, [])
+        self.assertIn("absent path", self.project_updates()[0][1])
 
     def test_a_linear_write_failure_does_not_abort_the_night_or_the_report(self):
         night = self.make_night([ticket("LAG-1")],

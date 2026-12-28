@@ -16,6 +16,7 @@ nightly_cap_pct = 8             # weekly percentage points per local Night, acro
 reserve_pct = 0.1               # stop early for metering latency
 poll_seconds = 5                # also check during every engine process
 balance_poll_seconds = 60       # read /api/balance at most this often (avoids 429 bursts)
+balance_attempts = 3            # initial read plus at most two retries
 balance_retry_seconds = 15      # retry delay after a transient unreadable balance
 balance_grace_seconds = 60      # stop if the balance stays unreadable this long
 # The local Ollama server proxies the authenticated balance request.
