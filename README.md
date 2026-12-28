@@ -5,8 +5,12 @@ It checks development work again after each Errand.
 The shared `Heim/agents/kinds.yaml` selects job-opening, summarize, research and
 freestyle Blocks. A description can override them under `## Agent brief`.
 The model has read-only web tools. The runtime claims the issue and posts one
-result through Heim MCP. It returns the issue to Todo with `agent:done` or
-`needs-info`. Remove the marker to allow another pass. For web access set
+result through Heim MCP. It returns the issue to Todo with `agent:done`.
+Set `ALLOWED_ACTOR_IDS` in nightly.env to the comma-separated Linear user IDs
+whose replies can clarify an Errand. An empty list ignores all replies.
+After two retries within budget, questions alone release the claim and appear
+as an error in the Night report. A human must clear existing `needs-info` holds.
+For web access set
 `OLLAMA_API_KEY` in the service environment. See
 [the Kind guide](../../linear/kinds-yaml-guide.md).
 
