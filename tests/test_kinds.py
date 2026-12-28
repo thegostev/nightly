@@ -59,11 +59,6 @@ defaults:
   output:
     comment: [verdict, bullets_3_5, sources_dated, gaps_assumptions_2]
     long: linear_document
-  stop_and_ask:
-    - missing_inputs
-    - conflicting_instructions
-    - external_action
-    - confidence_below_0_6
   guardrails: [core, errand-output]
   gates:
     web: read
@@ -111,7 +106,7 @@ kinds:
         steps:
           - 5-7 key ideas in plain words.
           - What Alex can do with it (max 3 actions).
-          - Open questions.
+          - What is still unverified.
 
   agent:research:
     description: A defined question to answer with a sourced brief and a recommendation.
@@ -120,11 +115,11 @@ kinds:
       brief:
         mode: recipe
         steps:
-          - Restate the question in one line; if it is not defined, ask.
+          - Choose the most useful research question from the title and context.
           - Find at least 3 dated sources; prefer primary ones.
           - The Verdict line is the recommendation, with its main reason.
           - 3-5 bullets carry the sourced brief - the answer, not the search log.
-          - The second Gaps / assumptions item is the open questions that remain.
+          - The second Gaps / assumptions item is what is still unverified.
 
   agent:freestyle:
     description: Anything. Do what adds the most value for Alex.
@@ -195,7 +190,7 @@ class RealFileTest(unittest.TestCase):
         self.assertIn("question", text)
         self.assertIn("source", text)
         self.assertIn("recommendation", text)
-        self.assertIn("open questions", text)
+        self.assertIn("what is still unverified", text)
 
     def test_freestyle_has_the_menu_and_the_opening_line(self):
         blocks = self.kinds.kinds["agent:freestyle"].blocks
@@ -231,7 +226,10 @@ class RealFileTest(unittest.TestCase):
         self.assertIn("core", plan.guardrails)
         self.assertEqual(plan.budget["max_turns"], 40)
         self.assertEqual(plan.output["comment"][0], "verdict")
-        self.assertIn("missing_inputs", plan.stop_and_ask)
+        self.assertFalse(hasattr(plan, "stop_and_ask"))
+        with self.assertRaises(kindslib.KindsError):
+            kindslib.Kinds(kindslib.parse_yaml(MINIMAL.replace(
+                "defaults:", "defaults:\n  stop_and_ask: [missing_inputs]")))
 
 
 class SelectionTableTest(unittest.TestCase):
@@ -563,3 +561,13 @@ def test_one_brief_can_select_across_kinds_without_mutating_the_next_run():
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_clarification_is_not_a_deliverable():
+    plan = kindslib.Kinds.from_file(REAL).resolve(issue("agent:research")).plan
+    for request in ("Which OS?", "**Verdict:** Please clarify the topic.",
+                    "I need more context before proceeding.\n- Which OS?",
+                    "Before I begin:\n1. Which OS?\n2. What version?",
+                    "NIGHTLY_NEEDS_INFO:\nWhich OS?", "<!-- agent:needs-info -->\nWhich OS?"):
+        assert plan.questions_only(request)
+    assert not plan.questions_only("**Verdict:** Five answered questions.\n1. Why? Because.")
